@@ -12,7 +12,7 @@ from zxparam.phase import Bit
 from zxparam.terms import NodeTerm, PhasePair, PhaseTerm, PiPair
 
 from tsim.compile.compile import compile_scalars
-from tsim.compile.evaluate import evaluate
+from tsim.compile.evaluate import evaluate, evaluate_scaled
 
 BITS: tuple[Bit, Bit] = (0, 1)
 PARAM_IDS = [3, 7, 11]
@@ -155,3 +155,26 @@ def test_parameter_free_phase_pairs_with_other_angles_stay_approximate():
     s = Scalar(base=Dyadic.one(), phase_pairs=[pair])
     assert compile_scalars([s], []).prefactor.has_approximate_floatfactors
     _assert_matches([s], [])
+
+
+@pytest.mark.parametrize("seed", range(10))
+@pytest.mark.parametrize("angles", [EXACT, EXACT + OTHER])
+def test_scaled_evaluation_is_the_same_number(seed, angles):
+    rng = random.Random(seed)
+    scalars = [_random_scalar(rng, angles) for _ in range(rng.randint(1, 4))]
+    compiled = compile_scalars(scalars, PARAM_IDS)
+    rows = np.array(list(itertools.product(BITS, repeat=3)), dtype=np.uint8)
+
+    value, exponent = evaluate_scaled(compiled, jnp.asarray(rows))
+    got = np.asarray(value) * 2.0 ** np.asarray(exponent, dtype=float)
+    want = np.asarray(evaluate(compiled, jnp.asarray(rows)))
+    scale = max(1.0, float(np.abs(want).max()))
+    np.testing.assert_allclose(got, want, rtol=1e-5, atol=1e-5 * scale)
+
+
+def test_scaled_evaluation_of_no_graphs_is_zero():
+    value, exponent = evaluate_scaled(
+        compile_scalars([], [3]), jnp.ones((5, 1), dtype=jnp.uint8)
+    )
+    np.testing.assert_array_equal(np.asarray(value), np.zeros(5, dtype=complex))
+    np.testing.assert_array_equal(np.asarray(exponent), np.zeros(5, dtype=int))

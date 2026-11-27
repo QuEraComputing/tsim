@@ -14,7 +14,7 @@ import numba
 import numpy as np
 import psutil
 
-from tsim.compile.evaluate import evaluate
+from tsim.compile.evaluate import evaluate, evaluate_scaled
 from tsim.compile.pipeline import compile_program
 from tsim.core.graph import prepare_graph
 from tsim.core.types import (
@@ -40,6 +40,23 @@ if TYPE_CHECKING:
 # discards in rounds of SCREEN_CHUNKS chunks of at most SCREEN_SHOTS shots.
 SCREEN_SHOTS = 2**14
 SCREEN_CHUNKS = 2
+
+# NOTE: largest power of two the sampler applies to a relative probability; within
+# the float32 range.
+_MAX_SHIFT = 96
+
+
+def _relative(value: jax.Array, value_exp: jax.Array, exponent: jax.Array) -> jax.Array:
+    """Return ``|value * 2**value_exp|`` in units of ``2**exponent``.
+
+    The marginal probability of a few hundred output bits is far below the
+    smallest float32, so the sampler never forms it. It keeps the power of two
+    of the current prefix as an integer and works with values relative to it.
+    """
+    # NOTE: a marginal is at most the one before it, so the shift is small; the
+    # clip only keeps a zero value, whose exponent means nothing, away from inf.
+    shift = jnp.clip(value_exp - exponent, -_MAX_SHIFT, _MAX_SHIFT)
+    return jnp.abs(value) * jnp.pow(2.0, shift)
 
 
 def _sample_component(
@@ -67,8 +84,12 @@ def _sample_component(
     # Pre-allocate output array with final shape to avoid dynamic hstack
     m_accumulated = jnp.zeros((batch_size, num_outputs), dtype=jnp.bool_)
 
-    # First circuit is normalization (only f-params)
-    prev = jnp.abs(evaluate(component.compiled_scalar_graphs[0], f_selected))
+    # First circuit is normalization (only f-params). prev is the probability of
+    # the bits sampled so far, in units of 2**prev_exp.
+    norm_value, prev_exp = evaluate_scaled(
+        component.compiled_scalar_graphs[0], f_selected
+    )
+    prev = jnp.abs(norm_value)
 
     ones = jnp.ones((batch_size, 1), dtype=jnp.bool_)
     zero = jnp.zeros((1, 1), dtype=jnp.bool_)
@@ -81,7 +102,8 @@ def _sample_component(
         # first sample's prefix with trying_bit=0 used by the norm check.
         params = jnp.hstack([f_selected, m_accumulated[:, :i], ones])
         check_row = jnp.hstack([f_selected[:1], m_accumulated[:1, :i], zero])
-        probs = jnp.abs(evaluate(circuit, jnp.vstack([params, check_row])))
+        value, value_exp = evaluate_scaled(circuit, jnp.vstack([params, check_row]))
+        probs = _relative(value, value_exp, jnp.append(prev_exp, prev_exp[:1]))
         p1 = probs[:batch_size]
         p0_single = probs[-1]
 
@@ -92,8 +114,10 @@ def _sample_component(
         bits = jax.random.bernoulli(subkey, p=p1 / prev)
         m_accumulated = m_accumulated.at[:, i].set(bits)
 
-        # Update prev using chain rule
-        prev = jnp.where(bits, p1, prev - p1)
+        # Update prev using chain rule. A 1 takes the new value with its own power
+        # of two, so the units follow the prefix down; a 0 stays in the old units.
+        prev = jnp.where(bits, jnp.abs(value[:batch_size]), prev - p1)
+        prev_exp = jnp.where(bits, value_exp[:batch_size], prev_exp)
 
     return m_accumulated, key, max_norm_deviation
 
