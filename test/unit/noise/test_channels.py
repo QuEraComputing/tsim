@@ -4,6 +4,7 @@ import pytest
 from numba.core import config as numba_config
 from numpy.testing import assert_allclose
 
+import tsim.noise.channels as channels_module
 import tsim.utils.kernels as kernels
 from tsim.noise.channels import (
     _BLOCK_SHOTS,
@@ -248,6 +249,39 @@ class TestChannelValidation:
         transform = np.array([[1, 0], [0, 1]], dtype=np.uint8)
         with pytest.raises(ValueError):
             ChannelSampler([bad_probs], transform, seed=42)
+
+    def test_channel_sampler_accepts_what_channel_accepts(self):
+        """ChannelSampler checks all channels at once, with Channel's verdicts."""
+        rng = np.random.default_rng(1)
+        cases = [np.array([1 + 1e-6, -1e-6]), np.array([np.nan, 1.0])]
+        for _ in range(300):
+            probs = rng.dirichlet(np.ones(2 ** int(rng.integers(0, 5))))
+            scale = rng.choice([0, 1e-6, 4e-6, 3e-5])
+            cases.append(probs + scale * rng.standard_normal(len(probs)))
+            # NOTE: sums at np.isclose's tolerance, where rounding decides.
+            cases.append(probs * (1 + rng.uniform(-1.02e-5, 1.02e-5)))
+        cases += [case.astype(np.float32) for case in cases[::10]]
+        for probs in cases:
+            num_bits = channel_num_bits(probs)
+            try:
+                Channel(probs=probs, unique_col_ids=tuple(range(num_bits)))
+                accepted = True
+            except ValueError:
+                accepted = False
+            transform = np.eye(num_bits + 1, dtype=np.uint8)
+            try:
+                ChannelSampler([error_probs(0.1), probs], transform)
+                assert accepted, probs
+            except ValueError:
+                assert not accepted, probs
+
+    def test_channel_sampler_rejects_more_bits_than_columns(self):
+        with pytest.raises(ValueError, match="2 error bits"):
+            ChannelSampler([error_probs(0.1)] * 2, np.ones((1, 1), dtype=np.uint8))
+
+    def test_channel_sampler_without_channels(self):
+        sampler = ChannelSampler([], np.zeros((2, 0), dtype=np.uint8), seed=1)
+        np.testing.assert_array_equal(sampler.sample(3), np.zeros((3, 2)))
 
     @pytest.mark.parametrize("size, num_bits", [(1, 0), (2, 1), (8, 3), (16, 4)])
     def test_channel_num_bits(self, size: int, num_bits: int):
@@ -1151,6 +1185,203 @@ class TestFireTables:
         np.testing.assert_array_equal(tables.flips.word, flip_cols)
         assert len(tables.outcome_start) == len(tables.p_fire) + 1
         assert tables.outcome_start[-1] == len(flip_start) - 1
+
+
+def _assert_same_bits(got: np.ndarray, expected: np.ndarray) -> None:
+    """Assert that two arrays have the same dtype, shape and bytes (so -0.0 != 0.0)."""
+    got, expected = np.asarray(got), np.asarray(expected)
+    assert got.dtype == expected.dtype
+    assert got.shape == expected.shape
+    assert got.tobytes() == expected.tobytes()
+
+
+def _python_fire_tables(channels, signature_matrix):
+    """The tables that Tsim built in Python loops before its kernels, for reference.
+
+    Returns ``p_fire``, ``outcome_start``, ``flips.start``, ``flips.word``,
+    ``alias_prob`` and ``alias_index``.
+    """
+    p_fire, cdf, flip_cols = [], [], []
+    outcome_start, flip_start = [0], [0]
+    for channel in channels:
+        probs = channel.probs.astype(np.float64)
+        conditional = np.cumsum(np.clip(probs[1:], 0, None))
+        fire = min(float(conditional[-1]), 1.0) if len(conditional) else 0.0
+        if fire == 0.0:
+            continue
+        p_fire.append(fire)
+        cdf.extend(conditional / conditional[-1])
+        outcome_start.append(len(cdf))
+        supports = [frozenset(signature_matrix.rows[c]) for c in channel.unique_col_ids]
+        flips = [frozenset()]
+        for outcome in range(1, len(probs)):
+            lowest = outcome & -outcome
+            flips.append(flips[outcome ^ lowest] ^ supports[lowest.bit_length() - 1])
+            flip_cols.extend(sorted(flips[outcome]))
+            flip_start.append(len(flip_cols))
+    starts = np.array(outcome_start, dtype=np.int64)
+    cdf = np.array(cdf, dtype=np.float64)
+    alias_prob = np.ones(len(cdf))
+    alias_index = np.arange(len(cdf), dtype=np.int64)
+    for c in range(len(starts) - 1):
+        first, last = int(starts[c]), int(starts[c + 1])
+        count = last - first
+        if count == 1:
+            continue
+        scaled = np.diff(cdf[first:last], prepend=0.0) * count
+        small = [i for i in range(count) if scaled[i] < 1.0]
+        large = [i for i in range(count) if scaled[i] >= 1.0]
+        while small and large:
+            low, high = small.pop(), large.pop()
+            alias_prob[first + low] = scaled[low]
+            alias_index[first + low] = first + high
+            scaled[high] -= 1.0 - scaled[low]
+            (small if scaled[high] < 1.0 else large).append(high)
+        for i in small + large:
+            alias_prob[first + i] = 1.0
+    return (
+        np.array(p_fire, dtype=np.float64),
+        starts,
+        np.array(flip_start, dtype=np.int64),
+        np.array(flip_cols, dtype=np.int64),
+        alias_prob,
+        alias_index,
+    )
+
+
+def _random_channels(rng, num_signatures: int, count: int) -> list[Channel]:
+    """Channels of 0 to 4 bits: shared, zero, tiny, near-1 and signed-zero probabilities."""
+    shared = [
+        error_probs(1e-3),
+        error_probs(0.5),
+        pauli_channel_1_probs(1e-3 / 3, 1e-3 / 3, 1e-3 / 3),
+        pauli_channel_2_probs(*([1e-3 / 15] * 15)),
+        np.array([0.0, 0.25, 0.0, 0.75]),
+    ]
+    channels = []
+    for _ in range(count):
+        num_bits = int(rng.choice([0, 1, 1, 2, 3, 4]))
+        kind = int(rng.integers(5))
+        if num_bits == 0:
+            probs = np.array([1.0])
+        elif kind == 0:
+            # NOTE: many channels of equal probability share their trials.
+            probs = shared[int(rng.integers(len(shared)))]
+            num_bits = channel_num_bits(probs)
+        elif kind == 1:
+            p = rng.choice([0.0, 1e-300, 1e-12, 0.3, 1 - 1e-12, 1.0])
+            probs = np.zeros(2**num_bits)
+            probs[int(rng.integers(1, 2**num_bits))] = p
+            probs[0] = 1.0 - p
+        else:
+            probs = rng.random(2**num_bits) * (rng.random(2**num_bits) < 0.6)
+            probs[0] += rng.choice([0.0, 1e-3, 10.0])
+            probs = probs / probs.sum() if probs.sum() else np.eye(2**num_bits)[0]
+            if kind == 3 and num_bits:
+                # NOTE: negative zero and tiny negative entries are clipped to 0.
+                i = int(rng.integers(1, 2**num_bits))
+                probs[0] += probs[i]
+                probs[i] = rng.choice([-0.0, -1e-17])
+        # NOTE: repeated column IDs are allowed and cancel in pairs.
+        col_ids = tuple(rng.integers(0, num_signatures, num_bits).tolist())
+        channels.append(Channel(probs=probs, unique_col_ids=col_ids))
+    return channels
+
+
+@pytest.fixture(params=["numba", "python"])
+def _table_kernels(request, monkeypatch):
+    """Run the table kernels compiled, and as Python, which coverage sees."""
+    if request.param == "python":
+        for name in ("_cdf_tables", "_flip_tables", "_alias_tables"):
+            kernel = vars(channels_module)[name]
+            monkeypatch.setattr(channels_module, name, vars(kernel)["py_func"])
+
+
+@pytest.mark.usefixtures("_table_kernels")
+class TestTablesMatchPythonConstruction:
+    """The kernels build the same bits as the Python loops that they replace.
+
+    Equal tables give equal samples for a seed, so these tests pin the samples.
+    """
+
+    @pytest.mark.parametrize("seed", range(8))
+    def test_fire_tables(self, seed):
+        rng = np.random.default_rng(seed)
+        num_signatures, num_f = int(rng.integers(1, 12)), int(rng.integers(0, 70))
+        density = rng.choice([0.05, 0.3])
+        rows = [
+            tuple(np.flatnonzero(rng.random(num_f) < density).tolist())
+            for _ in range(num_signatures)
+        ]
+        signature_matrix = SparseGF2Matrix(rows, num_f)
+        channels = _random_channels(rng, num_signatures, int(rng.integers(100, 300)))
+        tables = _fire_tables(channels, signature_matrix)
+        got = (
+            tables.p_fire,
+            tables.outcome_start,
+            tables.flips.start,
+            tables.flips.word,
+            tables.alias_prob,
+            tables.alias_index,
+        )
+        for got_array, expected in zip(
+            got, _python_fire_tables(channels, signature_matrix), strict=True
+        ):
+            _assert_same_bits(got_array, expected)
+        # Many channels fire with equal probabilities, so groups are shared.
+        assert len(tables.group_scale) < len(tables.p_fire)
+
+    def test_no_channels(self):
+        tables = _fire_tables([], SparseGF2Matrix([(0,)], 1))
+        for got, expected in zip(
+            (
+                tables.p_fire,
+                tables.outcome_start,
+                tables.flips.start,
+                tables.flips.word,
+            ),
+            _python_fire_tables([], SparseGF2Matrix([(0,)], 1))[:4],
+            strict=True,
+        ):
+            _assert_same_bits(got, expected)
+
+    @pytest.mark.parametrize("num_bits", range(5))
+    def test_xor_convolve(self, num_bits):
+        rng = np.random.default_rng(num_bits)
+        for _ in range(50):
+            a, b = (
+                rng.random(2**num_bits) * (rng.random(2**num_bits) < 0.7)
+                - (rng.random(2**num_bits) < 0.1) * 1e-17
+                for _ in range(2)
+            )
+            expected = np.zeros(2**num_bits)
+            for i in range(2**num_bits):
+                for j in range(2**num_bits):
+                    expected[i ^ j] += a[i] * b[j]
+            _assert_same_bits(xor_convolve(a, b), expected)
+
+    def test_expand_channel(self):
+        rng = np.random.default_rng(1)
+        for _ in range(100):
+            target = tuple(sorted(rng.choice(10, int(rng.integers(1, 5)), False)))
+            subset = rng.choice(target, int(rng.integers(0, len(target))), False)
+            # NOTE: a repeated source column cancels in pairs.
+            source = (
+                tuple(sorted(rng.choice(subset, len(subset) + 1)))
+                if len(subset)
+                else ()
+            )
+            probs = rng.dirichlet(np.ones(2 ** len(source)))
+            expected = np.zeros(2 ** len(target))
+            for old in range(len(probs)):
+                new = 0
+                for position, col in enumerate(source):
+                    if (old >> position) & 1:
+                        new ^= 1 << target.index(col)
+                expected[new] += probs[old]
+            got = expand_channel(Channel(probs=probs, unique_col_ids=source), target)
+            assert got.unique_col_ids == target
+            _assert_same_bits(got.probs, expected)
 
 
 class TestChannelSampler:
