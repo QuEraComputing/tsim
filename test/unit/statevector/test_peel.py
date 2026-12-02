@@ -12,12 +12,14 @@ from test.helpers.statevector import (
     plan_distribution,
     quantum_components,
     reference_rotate,
+    shot_sampler,
 )
 
 import numpy as np
 import pytest
 
 import tsim.statevector.program as program
+import tsim.statevector.shared as shared
 from tsim.circuit import Circuit
 from tsim.statevector.pbc import (
     MEASUREMENT,
@@ -363,4 +365,38 @@ def test_reference_flips_of_peeled_outputs_match_a_dense_simulation():
     for key, p in _dense(CIRCUITS["flipped"]).items():
         flipped = (key[0], key[1] ^ 1, key[2], key[3])
         exact[flipped] = exact.get(flipped, 0.0) + p
+    assert_matches_distribution(samples, exact)
+
+
+@pytest.mark.parametrize("records", [READOUT, ((-4, -3), (-3, -2), (-2, -1), (-4, -1))])
+@pytest.mark.parametrize("bit_packed", [False, True])
+@pytest.mark.parametrize("postselect", [False, True])
+def test_a_component_whose_outputs_read_no_outcome_is_not_run(
+    monkeypatch, records, bit_packed, postselect
+):
+    # NOTE: every output is peeled, so they read the noise alone, like direct
+    # outputs; running the component's tape would only cost time. Parities of
+    # measurements make outputs of several f-bits.
+    def fail(*args):
+        raise AssertionError("a component that reads no outcome ran")
+
+    monkeypatch.setattr(shared, "run_lanes", fail)
+    text = _stim(CIRCUITS["noisy_readout"], records)
+    sampler = Circuit(text).compile_detector_sampler(seed=4)
+    layout = shot_sampler(sampler).layout
+    assert layout.components == ()
+    assert layout.noise_only.all()
+    stats = sampler.stats
+    assert (stats.active_width, stats.num_components) == (0, 0)
+    assert stats.num_direct_outputs == 4
+    mask = np.array([True, True, False]) if postselect else None
+    samples = sampler.sample(
+        40_000, append_observables=True, bit_packed=bit_packed, postselection_mask=mask
+    )
+    if bit_packed:
+        samples = np.unpackbits(samples, axis=1, count=4, bitorder="little")
+    exact = _outputs(_dense(CIRCUITS["noisy_readout"]), records)
+    if postselect:
+        exact = {k: p for k, p in exact.items() if not (k[0] or k[1])}
+        exact = {k: p / sum(exact.values()) for k, p in exact.items()}
     assert_matches_distribution(samples, exact)
