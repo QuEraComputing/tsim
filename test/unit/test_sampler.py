@@ -932,6 +932,29 @@ def test_the_garbage_collector_stays_paused_until_the_last_thread_resumes(restor
     assert gc.isenabled()
 
 
+@pytest.mark.parametrize("enabled", [True, False])
+def test_a_forked_child_ends_the_pause_it_inherited(restore_gc, enabled):
+    # NOTE: the child's hook runs here as in a child, so that coverage sees it; the
+    # fork tests below run it in real children, which coverage does not follow.
+    pause = sampler_module._GCPause()
+    if enabled:
+        gc.enable()
+    else:
+        gc.disable()
+    pause.__enter__()
+    held = pause._lock
+    held.acquire()
+    pause._end_after_fork()
+    assert gc.isenabled() == enabled
+    assert pause._lock is not held and not pause._lock.locked()
+    with pause:
+        assert not gc.isenabled()
+    assert gc.isenabled() == enabled
+    held.release()
+    pause._end_after_fork()
+    assert gc.isenabled() == enabled
+
+
 _FORK_CHECK = """
 import gc
 import os
