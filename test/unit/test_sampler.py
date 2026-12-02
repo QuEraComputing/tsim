@@ -969,6 +969,49 @@ assert gc.isenabled()
 """
 
 
+# NOTE: forks while another thread starts and ends pauses as fast as it can; a
+# fork between its gc.disable() and its count of blocks left the child paused for
+# good (about 1 fork in 20 before the lock was held across forks).
+_FORK_RACE = """
+import gc
+import os
+import threading
+
+from tsim.sampler import _GCPause
+
+pause = _GCPause()
+stop = threading.Event()
+
+
+def compile_():
+    while not stop.is_set():
+        with pause:
+            pass
+
+
+thread = threading.Thread(target=compile_)
+thread.start()
+paused = 0
+for _ in range(200):
+    pid = os.fork()
+    if pid == 0:
+        with pause:
+            pass
+        os._exit(0 if gc.isenabled() else 1)
+    paused += os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+stop.set()
+thread.join()
+assert paused == 0, f"{paused} of 200 forked children stayed paused"
+assert gc.isenabled()
+"""
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="forks a process")
+def test_a_process_forked_while_a_pause_starts_gets_its_collector_back():
+    command = [sys.executable, "-W", "ignore::DeprecationWarning", "-c", _FORK_RACE]
+    subprocess.run(command, check=True, timeout=120)  # noqa: S603
+
+
 @pytest.mark.skipif(sys.platform != "linux", reason="forks a process")
 def test_a_process_forked_while_a_thread_compiles_gets_its_collector_back():
     # NOTE: a fresh interpreter, so that the fork does not copy the threads that

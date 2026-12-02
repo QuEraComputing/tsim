@@ -232,6 +232,9 @@ class _GCPause:
     another, and a process forked meanwhile starts with it restored. Until the last
     block ends, no thread's cyclic garbage is collected, and a ``gc.disable()`` in
     another thread meanwhile is undone if the collector was enabled before.
+
+    A ``KeyboardInterrupt`` raised in the few instructions where a block starts can
+    leave the collector disabled, as for any context manager that changes state.
     """
 
     def __init__(self) -> None:
@@ -239,14 +242,20 @@ class _GCPause:
         self._lock = threading.Lock()
         self._depth = 0
         self._was_enabled = False
-        # NOTE: a process forked while another thread compiles inherits the pause,
-        # and the lock if that thread held it, but not the compile that would end
-        # them.
+        # NOTE: a process forked while another thread compiles inherits the pause
+        # but not the compile that would end it. The lock is held across the fork,
+        # so that the child never sees the collector disabled before the count of
+        # blocks says so.
         if hasattr(os, "register_at_fork"):
-            os.register_at_fork(after_in_child=self._end_after_fork)
+            os.register_at_fork(
+                before=lambda: self._lock.acquire(),
+                after_in_parent=lambda: self._lock.release(),
+                after_in_child=self._end_after_fork,
+            )
 
     def _end_after_fork(self) -> None:
         """End the pause in a forked child, whose one thread is not compiling."""
+        # NOTE: the child's copy of the lock is held by the fork's own hook.
         self._lock = threading.Lock()
         if self._depth:
             self._depth = 0
