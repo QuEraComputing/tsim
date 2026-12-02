@@ -220,6 +220,39 @@ def _unpack(words, runs, width, out):
             _spread(bits, out, target)
 
 
+@kernel
+def _pack(words, runs, out):
+    """Write each shot's runs of output bits to its row of words in ``out``, in order.
+
+    Run ``(bit, length)`` holds bits ``bit … bit+length-1``, and a row holds its
+    runs in order from bit 0, with zeros past them, so its bytes are the bits as
+    ``np.packbits`` packs them in little order.
+    """
+    num_rows, num_words = words.shape
+    for s in numba.prange(num_rows):
+        target = 0
+        bits, filled = np.uint64(0), 0
+        for r in range(runs.shape[0]):
+            bit, length = runs[r, 0], runs[r, 1]
+            while length > 0:
+                take = min(length, 64 - filled)
+                w, shift = bit >> 6, np.uint64(bit & 63)
+                chunk = words[s, w] >> shift
+                if shift != 0 and w + 1 < num_words:
+                    chunk |= words[s, w + 1] << (np.uint64(64) - shift)
+                chunk &= np.uint64(0xFFFF_FFFF_FFFF_FFFF) >> np.uint64(64 - take)
+                bits |= chunk << np.uint64(filled)
+                filled += take
+                bit += take
+                length -= take
+                if filled == 64:
+                    out[s, target] = bits
+                    target += 1
+                    bits, filled = np.uint64(0), 0
+        if filled:
+            out[s, target] = bits
+
+
 @jit
 def _compact(rows, alive, width):
     """Move the first ``width`` words of each alive shot to the front, in order.
@@ -301,12 +334,17 @@ def _shrink(words: np.ndarray, rows: int) -> np.ndarray:
     return words
 
 
+def _runs(columns: np.ndarray) -> np.ndarray:
+    """Return the runs ``(first bit, length)`` of consecutive ``columns``, in order."""
+    starts = np.flatnonzero(np.diff(columns, prepend=-2) != 1)
+    lengths = np.diff(np.append(starts, len(columns)))
+    return np.stack([columns[starts], lengths], axis=1)
+
+
 def bool_outputs(words: np.ndarray, columns: np.ndarray) -> np.ndarray:
     """Return the output bits ``columns`` of every shot as booleans."""
     columns = np.asarray(columns, dtype=np.int64)
-    starts = np.flatnonzero(np.diff(columns, prepend=-2) != 1)
-    lengths = np.diff(np.append(starts, len(columns)))
-    runs = np.stack([columns[starts], lengths], axis=1)
+    runs = _runs(columns)
     size = len(words) * len(columns)
     out = np.empty(8 * -(-size // 64), dtype=np.uint64)
     _unpack(size, words, runs, len(columns), out)
@@ -332,6 +370,18 @@ def packed_outputs(words: np.ndarray, count: int, num_outputs: int) -> np.ndarra
     return packed
 
 
+def packed_columns(words: np.ndarray, columns: np.ndarray) -> np.ndarray:
+    """Return the output bits ``columns`` of every shot as ``np.packbits`` packs them.
+
+    Bits are in little order, and runs of consecutive columns move 64 bits at a
+    time. The result is a view of whole words, one row per shot.
+    """
+    columns = np.asarray(columns, dtype=np.int64)
+    out = np.empty((len(words), -(-len(columns) // 64)), dtype=np.uint64)
+    _pack(len(words) * len(columns), words, _runs(columns), out)
+    return out.view(np.uint8)[:, : -(-len(columns) // 8)]
+
+
 def read_outputs(
     words: np.ndarray, columns: np.ndarray, num_outputs: int, *, bit_packed: bool
 ) -> np.ndarray:
@@ -339,10 +389,11 @@ def read_outputs(
 
     Leading outputs in order are packed straight from the words.
     """
-    if bit_packed and np.array_equal(columns, np.arange(len(columns))):
+    if not bit_packed:
+        return bool_outputs(words, columns)
+    if np.array_equal(columns, np.arange(len(columns))):
         return packed_outputs(words, len(columns), num_outputs)
-    bits = bool_outputs(words, columns)
-    return np.packbits(bits, axis=1, bitorder="little") if bit_packed else bits
+    return packed_columns(words, columns)
 
 
 class ShotSampler:
