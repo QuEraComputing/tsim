@@ -1,9 +1,10 @@
 """Compilation of one component for ``strategy="active_statevector"``.
 
-``plan_component`` reads the Pauli ops off the component, schedules and
-plans them; ``lower`` turns the plan into the NumPy arrays of a
-``StatevectorComponent``: an action tape that ``shared.run_lanes`` runs, and the
-outputs as parities of the symbols the tape leaves behind.
+``plan_component`` reads the Pauli ops off the component, measures its
+determined outputs as the identity (``peel``), schedules and plans them;
+``lower`` turns the plan into the NumPy arrays of a ``StatevectorComponent``:
+an action tape that ``shared.run_lanes`` runs, and the outputs as parities of
+the symbols the tape leaves behind.
 """
 
 from __future__ import annotations
@@ -17,6 +18,7 @@ from zxparam import Graph
 
 from tsim.core.params import ParamLayout
 from tsim.statevector.pbc import ComponentLayout, read_pauli_ops
+from tsim.statevector.peel import peel_determined_outputs
 from tsim.statevector.plan import MeasureActive, MeasureDormant, Plan, Rotate, plan
 from tsim.statevector.schedule import schedule
 
@@ -112,6 +114,8 @@ def plan_component(
 ) -> tuple[Plan, ComponentLayout]:
     """Read the Pauli ops of one non-direct component, schedule and plan them.
 
+    Determined outputs are measured as the identity first (``peel``).
+
     Raises:
         ValueError: If the component cannot be read as Pauli ops or the
             plan needs more than ``MAX_WIDTH`` array axes.
@@ -126,6 +130,7 @@ def plan_component(
             "strategy='active_statevector' could not read the component with outputs "
             f"{outputs}: {error}. {STABILIZER_RANK_HINT}"
         ) from error
+    ops = peel_determined_outputs(ops)
     scheduled = schedule(ops)
     if scheduled.width > MAX_WIDTH:
         raise ValueError(
