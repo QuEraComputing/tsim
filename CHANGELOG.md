@@ -52,6 +52,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   17M; circuits whose time goes into the state vector are unchanged. Samples for
   a given seed on the CPU differ from earlier versions; they still depend on
   neither `batch_size` nor the thread count.
+- Compiling a sampler of a large noisy circuit is faster: the noise channels'
+  sampling tables are built by numba kernels instead of Python loops. The
+  detector sampler of the end-to-end d=5
+  [magic state cultivation](https://arxiv.org/abs/2409.17595) circuit compiles
+  in 2.1 s instead of 3.6 s, and that of a d=9 15-to-1 distillation circuit of
+  [Cain et al.](https://arxiv.org/abs/2505.13587) in 6.1 s instead of 7.0 s.
+  The tables, and so the samples of a seed, are unchanged.
 
 ## [1.1.0] - 2026-11-12
 

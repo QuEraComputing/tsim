@@ -5,8 +5,8 @@ from __future__ import annotations
 from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass
-from functools import cached_property
-from itertools import combinations
+from functools import cache, cached_property
+from itertools import combinations, pairwise
 from typing import NamedTuple, cast
 
 import numba
@@ -30,6 +30,9 @@ _DRAWS = 256
 _DENSE_WORDS = 8
 # NOTE: XOR-ed into a block's seed for the stream of its faults' outcomes.
 _OUTCOME_SALT = np.uint64(0xD1B54A32D192ED03)
+# A channel's probabilities lie in [0, 1] and sum to 1 up to these tolerances.
+_RANGE_TOL = 1e-6
+_SUM_TOL = 1e-8 + 1e-5
 
 
 @dataclass
@@ -53,14 +56,14 @@ class Channel:
 
     def __post_init__(self) -> None:
         """Validate channel probabilities."""
-        # NOTE: NumPy's overhead dominates for a channel's few outcomes, and
-        # simplification makes many channels, so the range is checked in plain
-        # Python and the sum without np.isclose, with its tolerance.
-        tol = 1e-6
+        # NOTE: NumPy's overhead dominates for a channel's few outcomes, so the
+        # range is checked in plain Python and the sum without np.isclose, with
+        # its tolerance.
         values = self.probs.tolist()
-        if min(values, default=0.0) < -tol or max(values, default=0.0) > 1.0 + tol:
+        low, high = min(values, default=0.0), max(values, default=0.0)
+        if low < -_RANGE_TOL or high > 1.0 + _RANGE_TOL:
             raise ValueError(f"Probabilities must lie in [0, 1], but got: {self.probs}")
-        if not abs(float(self.probs.sum()) - 1.0) <= 1e-8 + 1e-5:
+        if not abs(float(self.probs.sum()) - 1.0) <= _SUM_TOL:
             raise ValueError(
                 f"Probabilities must sum to 1, but got: {self.probs} "
                 f"(sum {np.sum(self.probs)})"
@@ -70,6 +73,37 @@ class Channel:
     def num_bits(self) -> int:
         """Number of bits in the channel (k where probs has shape 2^k)."""
         return channel_num_bits(self.probs)
+
+
+def _derived(probs: np.ndarray, unique_col_ids: tuple[int, ...]) -> Channel:
+    """Return a channel computed from valid channels, without validating it again."""
+    # NOTE: simplification builds a channel for nearly every input channel, and
+    # the check costs more than the step that made the channel.
+    channel = object.__new__(Channel)
+    channel.probs = probs
+    channel.unique_col_ids = unique_col_ids
+    return channel
+
+
+def _all_valid(channel_probs: list[np.ndarray]) -> bool:
+    """Return whether every channel clearly passes ``Channel``'s checks, checked at once.
+
+    Every channel has at least one outcome. ``Channel`` adds a channel's
+    probabilities in another order, so a sum within a margin of the tolerance,
+    or of probabilities that are not float64, is left to ``Channel`` to judge.
+    """
+    if not all(probs.dtype == np.float64 for probs in channel_probs):
+        return False
+    if not channel_probs:
+        return True
+    flat = np.concatenate(channel_probs)
+    if not (flat.min() >= -_RANGE_TOL and flat.max() <= 1.0 + _RANGE_TOL):
+        return False
+    starts = np.cumsum([0, *(len(probs) for probs in channel_probs[:-1])])
+    sums = np.add.reduceat(flat, starts)
+    # NOTE: the margin is far larger than the difference that the order of
+    # summation makes to float64 sums of a channel's outcomes.
+    return bool(np.all(np.abs(sums - 1.0) <= _SUM_TOL - 1e-9))
 
 
 def channel_num_bits(probs: np.ndarray) -> int:
@@ -278,14 +312,28 @@ def xor_convolve(probs_a: np.ndarray, probs_b: np.ndarray) -> np.ndarray:
 
     # NOTE: The convolution could be done in O(n*log(n)) using Walsh-Hadamard transform.
     # But since probability arrays are usually limited to <=16 entries, this is not
-    # worth the complexity.
-    result = np.zeros(n, dtype=np.float64)
-    for a in range(n):
-        for b in range(n):
-            o = a ^ b
-            result[o] += probs_a[a] * probs_b[b]
+    # worth the complexity. On both paths, each outcome o adds its terms
+    # P(A=a) * P(B=a^o) to 0 in order of a, as a double loop over a and b does:
+    # in plain Python for few outcomes, where NumPy's overhead dominates, and
+    # otherwise row by row over the products gathered by ``_xor_gather``.
+    if n <= 8:
+        b_probs = probs_b.tolist()
+        result = [0.0] * n
+        for a, p in enumerate(probs_a.tolist()):
+            for b, q in enumerate(b_probs):
+                result[a ^ b] += p * q
+        return np.array(result, dtype=np.float64)
+    products = np.multiply.outer(
+        np.asarray(probs_a, dtype=np.float64), np.asarray(probs_b, dtype=np.float64)
+    )
+    return np.add.reduce(products[_xor_gather(n)], axis=0, initial=0.0)
 
-    return result
+
+@cache
+def _xor_gather(n: int) -> tuple[np.ndarray, np.ndarray]:
+    """Return indices that gather ``products[a, a ^ o]`` into row ``a``, column ``o``."""
+    index = np.arange(n)
+    return index[:, None], index[:, None] ^ index[None, :]
 
 
 def reduce_null_bits(
@@ -314,6 +362,11 @@ def reduce_null_bits(
     result: list[Channel] = []
 
     for channel in channels:
+        # NOTE: most channels have no null bit and are kept as they are; one
+        # without bits goes on, to be removed.
+        if channel.unique_col_ids and null_col_id not in channel.unique_col_ids:
+            result.append(channel)
+            continue
         n = channel.num_bits
         non_null_positions = [
             i
@@ -333,7 +386,7 @@ def reduce_null_bits(
         probs_tensor = channel.probs.reshape((2,) * n, order="F")
         new_probs = probs_tensor.sum(axis=sum_axes).reshape(2**new_num_bits, order="F")
 
-        result.append(Channel(probs=new_probs, unique_col_ids=new_col_ids))
+        result.append(_derived(new_probs, new_col_ids))
 
     return result
 
@@ -356,15 +409,17 @@ def normalize_channels(channels: list[Channel]) -> list[Channel]:
     result: list[Channel] = []
 
     for channel in channels:
-        n = channel.num_bits
-        source_col_ids = np.array(channel.unique_col_ids)
-        axis_perm = np.argsort(source_col_ids, stable=True)
+        col_ids = channel.unique_col_ids
+        if all(a <= b for a, b in pairwise(col_ids)):
+            # NOTE: sorted already, as most are; the transpose would copy it.
+            result.append(channel)
+            continue
+        n = len(col_ids)
+        axis_perm = sorted(range(n), key=col_ids.__getitem__)
         probs_tensor = channel.probs.reshape((2,) * n, order="F")
         new_probs = probs_tensor.transpose(axis_perm).reshape(2**n, order="F")
 
-        result.append(
-            Channel(probs=new_probs, unique_col_ids=tuple(source_col_ids[axis_perm]))
-        )
+        result.append(_derived(new_probs, tuple(col_ids[i] for i in axis_perm)))
 
     return result
 
@@ -404,7 +459,7 @@ def fold_duplicate_channel_bits(channels: list[Channel]) -> list[Channel]:
                     new_idx ^= 1 << col_to_new_pos[col]
             new_probs[new_idx] += channel.probs[old_idx]
 
-        result.append(Channel(probs=new_probs, unique_col_ids=new_col_ids))
+        result.append(_derived(new_probs, new_col_ids))
 
     return result
 
@@ -444,16 +499,16 @@ def expand_channel(channel: Channel, target_col_ids: tuple[int, ...]) -> Channel
     n_target = len(target_col_ids)
     new_probs = np.zeros(2**n_target, dtype=np.float64)
 
-    for old_idx in range(len(channel.probs)):
-        # Map old bit pattern to the expanded pattern.
-        # Use XOR so duplicate source columns cancel mod 2.
-        new_idx = 0
-        for src_pos, src_col in enumerate(source_col_ids):
-            if (old_idx >> src_pos) & 1:
-                new_idx ^= 1 << source_to_target[src_col]
-        new_probs[new_idx] += channel.probs[old_idx]
+    # Map each old bit pattern to the expanded pattern.
+    # Use XOR so duplicate source columns cancel mod 2.
+    new_idx = np.zeros(len(channel.probs), dtype=np.int64)
+    old_idx = np.arange(len(channel.probs))
+    for src_pos, src_col in enumerate(source_col_ids):
+        new_idx ^= ((old_idx >> src_pos) & 1) << source_to_target[src_col]
+    # NOTE: add.at adds in index order, as a loop over the old patterns would.
+    np.add.at(new_probs, new_idx, channel.probs)
 
-    return Channel(probs=new_probs, unique_col_ids=target_col_ids)
+    return _derived(new_probs, target_col_ids)
 
 
 def merge_identical_channels(channels: list[Channel]) -> list[Channel]:
@@ -485,7 +540,7 @@ def merge_identical_channels(channels: list[Channel]) -> list[Channel]:
             combined_probs = group[0].probs.copy()
             for channel in group[1:]:
                 combined_probs = xor_convolve(combined_probs, channel.probs)
-            result.append(Channel(probs=combined_probs, unique_col_ids=col_ids))
+            result.append(_derived(combined_probs, col_ids))
 
     return result
 
@@ -511,9 +566,10 @@ def absorb_subset_channels(channels: list[Channel], max_bits: int = 4) -> list[C
 
     # NOTE: a channel of at most max_bits signatures has few strict subsets, so
     # they are looked up instead of compared with every other channel.
-    by_signatures: dict[frozenset[int], list[int]] = defaultdict(list)
+    # Keyed by sorted signatures, as combinations of sorted signatures come out.
+    by_signatures: dict[tuple[int, ...], list[int]] = defaultdict(list)
     for j, channel in enumerate(channels):
-        by_signatures[frozenset(channel.unique_col_ids)].append(j)
+        by_signatures[tuple(sorted(set(channel.unique_col_ids)))].append(j)
 
     result: list[Channel] = []
     absorbed: set[int] = set()
@@ -528,7 +584,7 @@ def absorb_subset_channels(channels: list[Channel], max_bits: int = 4) -> list[C
 
         if len(signatures) <= max_bits:
             subsets = (
-                frozenset(subset)
+                subset
                 for size in range(len(signatures))
                 for subset in combinations(signatures, size)
             )
@@ -544,7 +600,7 @@ def absorb_subset_channels(channels: list[Channel], max_bits: int = 4) -> list[C
                 current_probs = xor_convolve(current_probs, expanded_j.probs)
                 absorbed.add(j)
 
-        result.append(Channel(probs=current_probs, unique_col_ids=current_col_ids))
+        result.append(_derived(current_probs, current_col_ids))
 
     return result
 
@@ -580,21 +636,34 @@ def unique_columns(
     The distinct columns are sorted row-index tuples, in the order of
     ``np.unique(dense, axis=1)``: lexicographic, row 0 first.
     """
-    ids: dict[tuple[int, ...], int] = {}
-    distinct: list[tuple[int, ...]] = []
-    columns = matrix.columns()
-    column_ids = np.empty(len(columns), dtype=np.int64)
-    for i, column in enumerate(columns):
-        if column not in ids:
-            ids[column] = len(distinct)
-            distinct.append(column)
-        column_ids[i] = ids[column]
-    # NOTE: a column with a one in an earlier row is larger, so the dense order is
-    # the order of the negated row indices; a proper prefix (fewer ones) is smaller.
-    order = sorted(range(len(distinct)), key=lambda k: tuple(-r for r in distinct[k]))
-    rank = np.empty(len(order), dtype=np.int64)
-    rank[np.array(order, dtype=np.int64)] = np.arange(len(order))
-    return [distinct[k] for k in order], rank[column_ids]
+    # NOTE: each column is keyed by the bytes of its row indices r, encoded as
+    # big-endian 2^32 - 1 - r: comparing keys then compares the negated row
+    # indices, a proper prefix first, so sorting the keys gives the dense order.
+    # Python then touches each column once, as a bytes slice.
+    num_rows, num_cols = matrix.shape
+    lengths = np.fromiter((len(row) for row in matrix.rows), np.int64, num_rows)
+    flat_cols = np.fromiter(
+        (c for row in matrix.rows for c in row), np.int64, int(lengths.sum())
+    )
+    flat_rows = np.repeat(np.arange(num_rows, dtype=np.int64), lengths)
+    # The row indices of column c, in increasing order, are
+    # column_rows[start[c] : end[c]].
+    column_rows = flat_rows[np.argsort(flat_cols, kind="stable")]
+    end = np.cumsum(np.bincount(flat_cols, minlength=num_cols)).tolist()
+    start = [0, *end][:-1]
+    keys = (np.uint32(0xFFFFFFFF) - column_rows.astype(np.uint32)).astype(">u4")
+    buffer = keys.tobytes()
+    column_keys = [buffer[4 * s : 4 * e] for s, e in zip(start, end, strict=True)]
+    # A column of each key.
+    column_of = dict(zip(column_keys, range(num_cols), strict=True))
+    distinct = sorted(column_of)
+    rank = {key: k for k, key in enumerate(distinct)}
+    column_ids = np.fromiter((rank[key] for key in column_keys), np.int64, num_cols)
+    rows = column_rows.tolist()
+    signatures = [
+        tuple(rows[start[column_of[key]] : end[column_of[key]]]) for key in distinct
+    ]
+    return signatures, column_ids
 
 
 class ChannelSampler:
@@ -652,13 +721,20 @@ class ChannelSampler:
         null_col_id = 0 if signatures and not signatures[0] else None
 
         # Create Channel objects with unique_col_ids from inverse mapping
+        num_bits = [channel_num_bits(probs) for probs in channel_probs]
+        column_ids = inverse.tolist()
+        if sum(num_bits) > len(column_ids):
+            raise ValueError(
+                f"the channels have {sum(num_bits)} error bits, but error_transform "
+                f"has {len(column_ids)} columns"
+            )
+        # NOTE: when a channel is invalid, Channel raises its error.
+        make = _derived if _all_valid(channel_probs) else Channel
         channels: list[Channel] = []
         e_offset = 0
-        for probs in channel_probs:
-            num_bits = channel_num_bits(probs)
-            col_ids = tuple(int(inverse[e_offset + i]) for i in range(num_bits))
-            channels.append(Channel(probs=probs, unique_col_ids=col_ids))
-            e_offset += num_bits
+        for probs, bits in zip(channel_probs, num_bits, strict=True):
+            channels.append(make(probs, tuple(column_ids[e_offset : e_offset + bits])))
+            e_offset += bits
 
         self.channels = simplify_channels(channels, null_col_id=null_col_id)
         self.signature_matrix = SparseGF2Matrix(signatures, error_transform.shape[0])
@@ -752,8 +828,7 @@ class ChannelSampler:
         num_blocks = -(-num_samples // _BLOCK_SHOTS)
         if len(seeds) != num_blocks:
             raise ValueError(
-                f"{num_samples} samples need {num_blocks} block seeds, "
-                f"got {len(seeds)}"
+                f"{num_samples} samples need {num_blocks} block seeds, got {len(seeds)}"
             )
         _sample_blocks(
             num_samples * len(self._tables.p_fire),
@@ -780,8 +855,7 @@ class ChannelSampler:
         num_blocks = -(-num_samples // _BLOCK_SHOTS)
         if len(seeds) != num_blocks:
             raise ValueError(
-                f"{num_samples} samples need {num_blocks} block seeds, "
-                f"got {len(seeds)}"
+                f"{num_samples} samples need {num_blocks} block seeds, got {len(seeds)}"
             )
         if not (len(constant) == len(screen) == out.shape[1]):
             raise ValueError("constant and screen must cover every word of a row")
@@ -875,37 +949,40 @@ def _fire_tables(
             ``col_id`` lists the f-variables that column ID flips.
 
     """
-    p_fire: list[float] = []
-    cdf: list[float] = []
-    flip_cols: list[int] = []
-    outcome_start, flip_start = [0], [0]
-    # NOTE: signatures are sparse, so an outcome's flips are built as sets: those
-    # of its lowest bit XOR those of the outcome without that bit.
-    supports: dict[int, frozenset[int]] = {}
-    for channel in channels:
-        probs = channel.probs.astype(np.float64)
-        conditional = np.cumsum(np.clip(probs[1:], 0, None))
-        fire = min(float(conditional[-1]), 1.0) if len(conditional) else 0.0
-        if fire == 0.0:
-            continue
-        p_fire.append(fire)
-        cdf.extend(conditional / conditional[-1])
-        outcome_start.append(len(cdf))
-        for col_id in channel.unique_col_ids:
-            if col_id not in supports:
-                supports[col_id] = frozenset(signature_matrix.rows[col_id])
-        bit_supports = [supports[col_id] for col_id in channel.unique_col_ids]
-        flips: list[frozenset[int]] = [frozenset()]
-        for outcome in range(1, len(probs)):
-            lowest = outcome & -outcome
-            bit = lowest.bit_length() - 1
-            flips.append(flips[outcome ^ lowest] ^ bit_supports[bit])
-            flip_cols.extend(sorted(flips[outcome]))
-            flip_start.append(len(flip_cols))
-    starts = np.array(outcome_start, dtype=np.int64)
-    alias_prob, alias_index = _alias_tables(starts, np.array(cdf, dtype=np.float64))
-    fire_probs = np.array(p_fire, dtype=np.float64)
-    group_p, group = np.unique(fire_probs, return_inverse=True)
+    # NOTE: the tables are built by kernels over the channels laid end to end,
+    # since a Python loop over each channel's outcomes dominated large compiles.
+    num_bits = np.array([len(c.unique_col_ids) for c in channels], dtype=np.int64)
+    col_start = np.zeros(len(channels) + 1, dtype=np.int64)
+    np.cumsum(num_bits, out=col_start[1:])
+    probs_start = np.zeros(len(channels) + 1, dtype=np.int64)
+    np.cumsum(np.left_shift(1, num_bits), out=probs_start[1:])
+    flat_probs = (
+        np.concatenate([c.probs for c in channels]).astype(np.float64)
+        if channels
+        else np.zeros(0)
+    )
+    col_ids = np.fromiter(
+        (col for c in channels for col in c.unique_col_ids),
+        dtype=np.int64,
+        count=int(col_start[-1]),
+    )
+    rows = signature_matrix.rows
+    support_start = np.zeros(len(rows) + 1, dtype=np.int64)
+    np.cumsum([len(row) for row in rows], out=support_start[1:])
+    supports = np.fromiter(
+        (f for row in rows for f in row), dtype=np.int64, count=int(support_start[-1])
+    )
+    p_fire, outcome_start, cdf, fired = _cdf_tables(probs_start, flat_probs)
+    flip_start, flip_cols = _flip_tables(
+        fired,
+        col_start,
+        col_ids,
+        support_start,
+        supports,
+        signature_matrix.shape[1],
+    )
+    alias_prob, alias_index = _alias_tables(outcome_start, cdf)
+    group_p, group = np.unique(p_fire, return_inverse=True)
     group_start = np.zeros(len(group_p) + 1, dtype=np.int64)
     np.cumsum(np.bincount(group, minlength=len(group_p)), out=group_start[1:])
     with np.errstate(divide="ignore", over="ignore"):
@@ -915,12 +992,10 @@ def _fire_tables(
     # fires.
     scale = np.maximum(scale, np.finfo(np.float64).min)
     return _FireTables(
-        p_fire=fire_probs,
-        outcome_start=starts,
+        p_fire=p_fire,
+        outcome_start=outcome_start,
         flips=WordTables(
-            np.array(flip_start, dtype=np.int64),
-            np.array(flip_cols, dtype=np.int64),
-            np.ones(len(flip_cols), dtype=np.uint8),
+            flip_start, flip_cols, np.ones(len(flip_cols), dtype=np.uint8)
         ),
         alias_prob=alias_prob,
         alias_index=alias_index,
@@ -930,29 +1005,145 @@ def _fire_tables(
     )
 
 
-def _alias_tables(
-    outcome_start: np.ndarray, cdf: np.ndarray
-) -> tuple[np.ndarray, np.ndarray]:
-    """Return Vose's alias tables of every channel's conditional outcomes."""
+@jit
+def _cdf_tables(probs_start, probs):
+    """Return the tables of the channels that can fire, and the channels' indices.
+
+    Channel ``c`` has the outcome probabilities ``probs[probs_start[c] :
+    probs_start[c + 1]]``. Returns ``p_fire``, ``outcome_start`` and the
+    conditional CDF of each channel's non-identity outcomes, laid end to end,
+    for the channels that can fire, and those channels' indices.
+    """
+    num_channels = len(probs_start) - 1
+    p_fire = np.empty(num_channels, dtype=np.float64)
+    outcome_start = np.zeros(num_channels + 1, dtype=np.int64)
+    cdf = np.empty(len(probs), dtype=np.float64)
+    fired = np.empty(num_channels, dtype=np.int64)
+    kept = 0
+    size = 0
+    for c in range(num_channels):
+        first, last = probs_start[c], probs_start[c + 1]
+        # NOTE: max keeps a -0.0 that np.clip would make 0.0, but adding it to
+        # 0.0 gives 0.0, so the sums are np.cumsum(np.clip(probs, 0, None)) bit
+        # for bit, and so are the tables built from them.
+        total = 0.0
+        for k in range(first + 1, last):
+            total += max(probs[k], 0.0)
+            cdf[size + k - first - 1] = total
+        if total == 0.0:
+            continue
+        for k in range(size, size + last - first - 1):
+            cdf[k] /= total
+        size += last - first - 1
+        p_fire[kept] = min(total, 1.0)
+        fired[kept] = c
+        kept += 1
+        outcome_start[kept] = size
+    return (
+        p_fire[:kept].copy(),
+        outcome_start[: kept + 1].copy(),
+        cdf[:size].copy(),
+        fired[:kept].copy(),
+    )
+
+
+@jit
+def _flip_tables(channels, col_start, col_ids, support_start, supports, num_f):
+    """Return ``WordTables.start`` and ``word`` of the outcomes of ``channels``.
+
+    Channel ``c`` has the bits of column IDs ``col_ids[col_start[c] :
+    col_start[c + 1]]``, and column ID ``i`` flips the f-variables
+    ``supports[support_start[i] : support_start[i + 1]]``. An outcome flips the
+    f-variables that an odd number of its bits flip, in increasing order.
+    """
+    parity = np.zeros(num_f, dtype=np.bool_)
+    seen = np.full(num_f, -1, dtype=np.int64)
+    touched = np.empty(num_f, dtype=np.int64)
+    num_outcomes = 0
+    for c in channels:
+        num_outcomes += (1 << (col_start[c + 1] - col_start[c])) - 1
+    flip_start = np.zeros(num_outcomes + 1, dtype=np.int64)
+    flip_cols = np.empty(16, dtype=np.int64)
+    size = 0
+    outcome = 0
+    for c in channels:
+        first = col_start[c]
+        bits = col_start[c + 1] - first
+        for pattern in range(1, 1 << bits):
+            count = 0
+            for b in range(bits):
+                if (pattern >> b) & 1:
+                    col = col_ids[first + b]
+                    for j in range(support_start[col], support_start[col + 1]):
+                        f = supports[j]
+                        if seen[f] != outcome:
+                            seen[f] = outcome
+                            touched[count] = f
+                            count += 1
+                        parity[f] = not parity[f]
+            if size + count > len(flip_cols):
+                grown = np.empty(2 * (size + count), dtype=np.int64)
+                grown[:size] = flip_cols[:size]
+                flip_cols = grown
+            for f in np.sort(touched[:count]):
+                if parity[f]:
+                    flip_cols[size] = f
+                    size += 1
+                parity[f] = False
+            outcome += 1
+            flip_start[outcome] = size
+    return flip_start, flip_cols[:size].copy()
+
+
+@jit
+def _alias_tables(outcome_start, cdf):
+    """Return Vose's alias tables of every channel's conditional outcomes.
+
+    ``small`` and ``large`` are stacks of slots, filled and emptied in the order
+    that lists with ``append`` and ``pop`` would be.
+    """
     alias_prob = np.ones(len(cdf))
-    alias_index = np.arange(len(cdf), dtype=np.int64)
+    alias_index = np.arange(len(cdf))
+    small = np.empty(len(cdf), dtype=np.int64)
+    large = np.empty(len(cdf), dtype=np.int64)
+    scaled = np.empty(len(cdf), dtype=np.float64)
     for c in range(len(outcome_start) - 1):
-        first, last = int(outcome_start[c]), int(outcome_start[c + 1])
+        first, last = outcome_start[c], outcome_start[c + 1]
         count = last - first
         if count == 1:
             continue
-        scaled = np.diff(cdf[first:last], prepend=0.0) * count
-        small = [i for i in range(count) if scaled[i] < 1.0]
-        large = [i for i in range(count) if scaled[i] >= 1.0]
-        while small and large:
-            low, high = small.pop(), large.pop()
+        previous = 0.0
+        for i in range(count):
+            scaled[i] = (cdf[first + i] - previous) * count
+            previous = cdf[first + i]
+        num_small = 0
+        num_large = 0
+        for i in range(count):
+            if scaled[i] < 1.0:
+                small[num_small] = i
+                num_small += 1
+        for i in range(count):
+            if scaled[i] >= 1.0:
+                large[num_large] = i
+                num_large += 1
+        while num_small and num_large:
+            num_small -= 1
+            num_large -= 1
+            low, high = small[num_small], large[num_large]
             alias_prob[first + low] = scaled[low]
             alias_index[first + low] = first + high
             scaled[high] -= 1.0 - scaled[low]
-            (small if scaled[high] < 1.0 else large).append(high)
+            if scaled[high] < 1.0:
+                small[num_small] = high
+                num_small += 1
+            else:
+                large[num_large] = high
+                num_large += 1
         # NOTE: the slots left over have probability 1 up to rounding.
-        for i in small + large:
-            alias_prob[first + i] = 1.0
+        for i in range(num_small):
+            alias_prob[first + small[i]] = 1.0
+        for i in range(num_large):
+            alias_prob[first + large[i]] = 1.0
     return alias_prob, alias_index
 
 
