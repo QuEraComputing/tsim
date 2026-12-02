@@ -274,10 +274,14 @@ def test_parallel_amplitude_loops_give_the_serial_samples(
         return sampler.sample(200, append_observables=True, postselection_mask=mask)
 
     serial = sample(1)
-    # NOTE: a call of one chunk on several threads runs its amplitude loops in
-    # parallel chunks once their work reaches PARALLEL_WORK.
+    # NOTE: a call of one chunk on several threads runs alone, on the kernels'
+    # parallel compilation, whose amplitude loops run in parallel chunks once
+    # their work reaches PARALLEL_WORK.
     monkeypatch.setattr(kernels, "PARALLEL_WORK", 1)
     monkeypatch.setattr(shots_module, "PARALLEL_WORK", 1)
+    monkeypatch.setattr(
+        shots_module.ShotSampler, "_schedule", lambda self, shots, *_: (shots, 1)
+    )
     np.testing.assert_array_equal(sample(4), serial)
 
 
