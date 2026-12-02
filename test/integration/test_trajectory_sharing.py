@@ -290,11 +290,12 @@ def test_parallel_amplitude_loops_give_the_serial_samples(
 @pytest.mark.parametrize(
     ("count", "shots", "batch_size", "expected"),
     [
-        (4, 40_000, None, [10_000] * 4),
+        # NOTE: chunks of a noise block or more hold whole blocks.
+        (4, 40_000, None, [12_288] * 3 + [3_136]),
         (1, 70_000, None, [65_536, 4_464]),
         # NOTE: 1_000 / 4 is below MIN_CHUNK_SHOTS, so chunks round up to 256.
         (4, 1_000, None, [256, 256, 256, 232]),
-        (2, 20_000, 9_000, [9_000, 9_000, 2_000]),
+        (2, 20_000, 9_000, [8_192, 8_192, 3_616]),
         (2, 5_000, 100, [100] * 50),
     ],
 )

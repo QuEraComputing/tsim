@@ -623,6 +623,8 @@ def sample_lanes(
             scratch_width(program),
             seed if scratch_seed is None else scratch_seed,
         ),
+        # NOTE: reused amplitudes hold garbage too.
+        np.full((len(words), 1 << compiled.width), np.nan, dtype=np.complex128),
         shared._POISON,
         parallel_work,
         numba.get_num_threads(),

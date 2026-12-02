@@ -861,8 +861,8 @@ def _clear(amps, lanes, lo, hi):
 
 @jit
 def _grown(array, rows, used):
-    """Return ``array`` with ``rows`` rows, keeping the first ``used``."""
-    out = np.zeros((rows, array.shape[1]), dtype=array.dtype)
+    """Return ``array`` with ``rows`` rows: the first ``used`` kept, the rest garbage."""
+    out = np.empty((rows, array.shape[1]), dtype=array.dtype)
     out[:used] = array[:used]
     return out
 
@@ -1155,6 +1155,18 @@ def _renumber(live, n, code, code_row, alive, size):
 
 
 @jit
+def _lanes_in(held, rows, width):
+    """Return ``held`` if it has ``rows`` rows of ``2^width`` amplitudes, else new ones.
+
+    The amplitudes may hold anything: a lane's amplitudes past its region are
+    cleared before they are read.
+    """
+    if held.shape[0] >= rows and held.shape[1] == 1 << width:
+        return held
+    return np.empty((rows, 1 << width), dtype=np.complex128)
+
+
+@jit
 def _room(amps, needed, size, most):
     """Return ``amps`` with rows for ``needed`` lanes, keeping the first ``size``.
 
@@ -1178,6 +1190,7 @@ def run_lanes(
     codes,
     wide,
     flags,
+    held,
     poison,
     parallel_work,
     threads,
@@ -1191,8 +1204,11 @@ def run_lanes(
     so later components skip it, and its outputs are left unfinished. Without
     ``share`` each shot runs on a lane of its own. ``ints``, ``codes``, ``wide``
     and ``flags`` are the arrays of a ``LaneScratch`` for at least the chunk's
-    shots and ``scratch_width(program)`` words. The amplitude loops run in up to
-    ``4 * threads`` parallel chunks once their work reaches ``parallel_work``.
+    shots and ``scratch_width(program)`` words. The lanes start in ``held``
+    (rows of ``2^width`` amplitudes of any value) if it has rows for the first
+    ones, and move to new arrays as they outgrow it. The amplitude loops run in
+    up to ``4 * threads`` parallel chunks once their work reaches
+    ``parallel_work``.
 
     Returns:
         ``(deviation, groups, peak, size, dead)``: the largest normalization
@@ -1340,7 +1356,7 @@ def run_lanes(
     # then never splits, with the same draws: the samples do not depend on
     # sharing.
     lanes = 1 if share else n
-    amps = np.zeros((max(lanes, min(n, 16)), 1 << width), dtype=np.complex128)
+    amps = _lanes_in(held, max(lanes, min(n, 16)), width)
     for r in range(lanes):
         amps[r, 0] = 1
         for w in range(lane_words):
