@@ -103,7 +103,12 @@ class GraphBuilder:
         self._silent_records: list[Vertex] = []
         self._detectors: list[Vertex] = []
         self._observables: dict[int, Vertex] = {}
-        self._annotation_cols: set[float] = set()
+        self._annotation_next: dict[float, float] = {}
+        """The reserved annotation columns, each mapped to a later column ``d`` such
+        that ``c, c + 1, …, d - 1`` are all reserved (see ``_annotation_col``)."""
+        self._annotation_end: float = 0
+        """One past the last reserved annotation column, or 0 before the first (no
+        annotation column is negative, since records are in column 1 or later)."""
         self._first_vertex: dict[int, Vertex] = {}
         self._last_vertex: dict[int, Vertex] = {}
         self._channel_probs: list[np.ndarray] = []
@@ -555,23 +560,31 @@ class GraphBuilder:
             self._xor_record(v0, record_index)
 
     def _annotation_col(self, record_indices: list[int]) -> float:
-        """Pick a fresh column for a detector/observable vertex, and reserve it.
+        """Reserve and return the column of a new detector or observable spider.
 
-        No records is valid Stim and represents a deterministic-zero annotation;
-        fall back to a column after existing annotations rather than `min()` on an
-        empty set. Annotation vertices never move, so their columns are kept as a
-        set rather than read off the graph every time.
+        It is the first free annotation column of ``c, c + 1, …``, where ``c`` is
+        half a column before the earliest of the records. No records is valid Stim
+        and represents a deterministic-zero annotation, which goes after every
+        reserved column. The reserved columns are kept here rather than read off
+        the graph, since annotation spiders never move.
         """
-        d_cols = self._annotation_cols
         if record_indices:
             col: float = (
                 min(self._graph.col(self._records[i]) for i in record_indices) - 0.5
             )
         else:
-            col = (max(d_cols) + 1) if d_cols else 0
-        while col in d_cols:
-            col += 1
-        d_cols.add(col)
+            col = self._annotation_end
+        # NOTE: following _annotation_next skips whole runs of reserved columns, and
+        # pointing every column on the way past the new one keeps a round of many
+        # detectors, which all start at the same column, linear. Stepping one column
+        # at a time was quadratic: 2.7 s of cain_15to1_d9's 7.2 s compile.
+        visited = [col]
+        while col in self._annotation_next:
+            col = self._annotation_next[col]
+            visited.append(col)
+        for c in visited:
+            self._annotation_next[c] = col + 1
+        self._annotation_end = max(self._annotation_end, col + 1)
         return col
 
     def _xor_record(self, annotation: Vertex, record_index: int) -> None:

@@ -1,5 +1,7 @@
 """Building open and closed graphs, and preparing them for sampling."""
 
+import random
+import time
 from fractions import Fraction
 from test.helpers.gate_matrices import CNOT, H
 from test.helpers.tensors import doubled
@@ -13,6 +15,7 @@ from zxparam import Domain, VertexType
 from zxparam.phase import Bit, Phase
 
 from tsim.circuit import Circuit
+from tsim.core.builder import GraphBuilder
 from tsim.core.graph import prepare_graph, transform_error_basis
 from tsim.core.parse import parse_stim_circuit
 
@@ -366,6 +369,67 @@ def test_annotations_take_the_first_free_column_before_their_records():
     # NOTE: without records, an annotation goes after the last one.
     assert [g.col(v) for v in builder.detectors] == [0.5, 1.5, 2.5, 3.5, 6.5, 7.5]
     assert [g.col(v) for v in builder.observables] == [5.5, 4.5]
+
+
+def _stepped_columns(starts: list[float | None]) -> list[float]:
+    """Reserve annotation columns by stepping past reserved ones one at a time.
+
+    This is how the builder reserved them before it followed pointers. A start of
+    None goes after the last reserved column, or to 0.
+    """
+    reserved: set[float] = set()
+    columns = []
+    for start in starts:
+        col = start if start is not None else max(reserved, default=-1) + 1
+        while col in reserved:
+            col += 1
+        reserved.add(col)
+        columns.append(col)
+    return columns
+
+
+def test_annotation_columns_match_stepping_past_reserved_columns():
+    # NOTE: records in columns close together and far apart, so that runs of
+    # reserved columns grow into each other and leave gaps that later detectors
+    # fill, below the last reserved column.
+    record_cols = [1, 2, 3, 4, 300, 301, 600, 900]
+    builder = GraphBuilder()
+    for qubit, col in enumerate(record_cols):
+        for _ in range(col - 1):
+            builder.advance(qubit)
+        builder.measure(qubit)
+    g = builder.graph
+    assert [g.col(v) for v in builder.records] == record_cols
+    # NOTE: detectors without records go after every reserved column, so the first
+    # ones take integer columns, and so do later ones while the detectors on
+    # record 0 (in column 1) take the half-integer columns below them.
+    starts: list[float | None] = [None] * 10
+    starts += [0.5, None] * 8
+    for start in starts:
+        builder.add_detector([] if start is None else [0])
+    rng = random.Random(0)
+    # NOTE: a quarter of the detectors have no records.
+    for _ in range(2000):
+        records = rng.sample(range(len(record_cols)), rng.randrange(4))
+        builder.add_detector(records)
+        starts.append(min(record_cols[i] for i in records) - 0.5 if records else None)
+    assert [g.col(v) for v in builder.detectors] == _stepped_columns(starts)
+
+
+def test_a_round_of_many_detectors_reserves_their_columns_in_linear_time():
+    builder = GraphBuilder()
+    n = 30_000
+    for qubit in range(n):
+        builder.measure(qubit)
+    start = time.perf_counter()
+    for record in range(n):
+        builder.add_detector([record])
+    elapsed = time.perf_counter() - start
+    g = builder.graph
+    assert [g.col(v) for v in builder.detectors] == [i + 0.5 for i in range(n)]
+    # NOTE: on a Ryzen 9 9900X the loop takes 0.04 s, and took 11 s when columns
+    # were reserved by stepping past the reserved ones one at a time.
+    assert elapsed < 2
 
 
 @pytest.mark.parametrize("sample_detectors", [False, True])
