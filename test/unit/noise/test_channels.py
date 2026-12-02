@@ -4,6 +4,7 @@ import pytest
 from numba.core import config as numba_config
 from numpy.testing import assert_allclose
 
+import tsim.noise.channels as channels_module
 import tsim.utils.kernels as kernels
 from tsim.noise.channels import (
     _BLOCK_SHOTS,
@@ -277,6 +278,10 @@ class TestChannelValidation:
     def test_channel_sampler_rejects_more_bits_than_columns(self):
         with pytest.raises(ValueError, match="2 error bits"):
             ChannelSampler([error_probs(0.1)] * 2, np.ones((1, 1), dtype=np.uint8))
+
+    def test_channel_sampler_without_channels(self):
+        sampler = ChannelSampler([], np.zeros((2, 0), dtype=np.uint8), seed=1)
+        np.testing.assert_array_equal(sampler.sample(3), np.zeros((3, 2)))
 
     @pytest.mark.parametrize("size, num_bits", [(1, 0), (2, 1), (8, 3), (16, 4)])
     def test_channel_num_bits(self, size: int, num_bits: int):
@@ -1283,6 +1288,16 @@ def _random_channels(rng, num_signatures: int, count: int) -> list[Channel]:
     return channels
 
 
+@pytest.fixture(params=["numba", "python"])
+def _table_kernels(request, monkeypatch):
+    """Run the table kernels compiled, and as Python, which coverage sees."""
+    if request.param == "python":
+        for name in ("_cdf_tables", "_flip_tables", "_alias_tables"):
+            kernel = vars(channels_module)[name]
+            monkeypatch.setattr(channels_module, name, vars(kernel)["py_func"])
+
+
+@pytest.mark.usefixtures("_table_kernels")
 class TestTablesMatchPythonConstruction:
     """The kernels build the same bits as the Python loops that they replace.
 
