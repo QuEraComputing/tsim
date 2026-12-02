@@ -3,18 +3,17 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Callable
 from dataclasses import dataclass
 from functools import cache, cached_property
 from itertools import combinations, pairwise
-from typing import NamedTuple, cast
+from typing import NamedTuple
 
 import numba
 import numpy as np
 from numba import types
 from numba.extending import intrinsic
 
-from tsim.utils.kernels import jit, kernel
+from tsim.utils.kernels import jit, kernel, lower_to
 from tsim.utils.linalg import SparseGF2Matrix
 from tsim.utils.rng import GOLDEN, fill_log1m, splitmix64
 
@@ -1225,8 +1224,12 @@ def _select_intrinsic(typingctx, condition, if_true, if_false):
     return if_true(condition, if_true, if_false), codegen
 
 
-# NOTE: the cast only tells type checkers how the kernel calls it.
-_select = cast(Callable[[bool, int, int], int], _select_intrinsic)
+def _select(condition: bool, if_true: int, if_false: int) -> int:
+    """Return ``if_true if condition else if_false``; kernels compile it to a conditional move."""
+    return if_true if condition else if_false
+
+
+lower_to(_select, _select_intrinsic)
 
 
 @jit

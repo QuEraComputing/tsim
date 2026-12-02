@@ -11,6 +11,7 @@ from tsim.noise.channels import (
     ChannelSampler,
     _alias_tables,
     _fire_tables,
+    _sample_block,
     absorb_subset_channels,
     channel_num_bits,
     correlated_error_probs,
@@ -1775,6 +1776,31 @@ class TestTrialStreams:
             part_seeds = seeds[start // _BLOCK_SHOTS : -(-stop // _BLOCK_SHOTS)]
             sampler.sample_words(parts[start:stop], tables, part_seeds)
         np.testing.assert_array_equal(parts, words)
+
+    @pytest.mark.parametrize("layout", ["bytes", "dense", "overflow"])
+    def test_the_block_kernel_runs_as_python(self, layout):
+        """``_sample_block`` as Python, which coverage sees, gives the compiled rows."""
+        sampler = _stream_sampler(seed=4)
+        num_f = sampler.signature_matrix.shape[1]
+        flips = {
+            "bytes": lambda: sampler._tables.flips,
+            "dense": lambda: sampler.word_tables(
+                np.arange(num_f), 3 * np.arange(num_f)
+            ),
+            "overflow": lambda: sampler.word_tables(*_stream_layout(sampler)),
+        }[layout]()
+        assert flips.padded.dense == (layout == "dense")
+        width = int(flips.word.max()) + 1
+        tables = sampler._kernel_tables(flips)
+        # NOTE: 300 rows, not a power of two, so some trials fall past the rows.
+        compiled = np.full((300, width), 5, dtype=flips.mask.dtype)
+        python = compiled.copy()
+        _sample_block(compiled, np.uint64(9), *tables)
+        # NOTE: the uint64 scalars wrap as they do in numba.
+        with np.errstate(over="ignore"):
+            vars(_sample_block)["py_func"](python, np.uint64(9), *tables)
+        assert compiled.any()
+        np.testing.assert_array_equal(python, compiled)
 
 
 @pytest.mark.parametrize("sparse", [False, True])
