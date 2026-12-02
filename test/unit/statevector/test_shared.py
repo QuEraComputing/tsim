@@ -192,6 +192,8 @@ def _paths(compiled):
     sparse = ~masked.dense
     if masked.dense.any():
         found.add("coordinate of coins")
+    if (masked.dense[1:] & masked.dense[:-1]).any():
+        found.add("consecutive coordinates of coins")
     if sparse.any():
         found.add("coordinate of key bits")
     if (np.diff(masked.coord_col_start)[sparse] > 1).any():
@@ -218,6 +220,7 @@ def test_the_test_circuits_take_every_path_of_the_executor():
     )
     assert found == {
         "coordinate of coins",
+        "consecutive coordinates of coins",
         "coordinate of key bits",
         "coordinate of several key bits",
         "test of coins",
@@ -557,3 +560,55 @@ def test_the_common_prefix_runs_the_leading_shared_rotations(name):
             assert program.splits[start] or program.sign_row[start].any()
     if name == "long_prefix":
         assert max(starts) >= 20
+
+
+def _python_kernels(monkeypatch):
+    """Run ``run_lanes`` and the kernels it calls as Python, which coverage sees."""
+    python = vars(shared.run_lanes)["py_func"]
+    monkeypatch.setattr(shared, "run_lanes", lambda work, *args: python(*args))
+    for name, value in list(vars(shared).items()):
+        if hasattr(value, "py_func"):
+            monkeypatch.setattr(shared, name, value.py_func)
+    monkeypatch.setattr(shared, "_popcount", lambda v: np.uint64(int(v).bit_count()))
+    monkeypatch.setattr(
+        shared,
+        "_trailing_zeros",
+        lambda v: np.uint64((int(v) & -int(v)).bit_length() - 1),
+    )
+
+
+@pytest.mark.parametrize("postselect", [False, True])
+@pytest.mark.parametrize("share", [True, False])
+def test_the_executor_runs_alike_as_python(share, postselect, monkeypatch):
+    # NOTE: chunks of many shots, of one (whose lanes may all be certain or
+    # their buckets empty) and of none.
+    cases = []
+    for name in NAMES:
+        for planned, component_layout, compiled in _compiled(name):
+            postselected = np.full(compiled.num_outputs, postselect)
+            f_params = _f_params(component_layout, f_patterns(planned.num_f, 4), 40)
+            for rows in (f_params, f_params[:1], f_params[-1:], f_params[:0]):
+                cases.append((compiled, rows, postselected))
+    seeds = range(3)
+    expected = [
+        sample_lanes(c, f, seed, share, p, parallel_work=1)
+        for c, f, p in cases
+        for seed in seeds
+    ]
+    _python_kernels(monkeypatch)
+    # NOTE: parallel chunks for the amplitude loops, and NaN in every amplitude
+    # the executor must not read; the uint64 scalars wrap as they do in numba.
+    monkeypatch.setattr(shared, "_POISON", True)
+    with np.errstate(over="ignore", invalid="ignore"):
+        got = [
+            sample_lanes(c, f, seed, share, p, parallel_work=1)
+            for c, f, p in cases
+            for seed in seeds
+        ]
+    for (samples, deviation, stats), (other, other_deviation, more) in zip(
+        expected, got, strict=True
+    ):
+        np.testing.assert_array_equal(other, samples)
+        np.testing.assert_array_equal(more.pop("alive"), stats.pop("alive"))
+        assert other_deviation == deviation
+        assert more == stats

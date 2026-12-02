@@ -202,6 +202,36 @@ SHARING_CIRCUITS: dict[str, str] = {
         M 0
         DETECTOR rec[-1]
     """,
+    # NOTE: each T after the first reads one more coin, so the coordinates of
+    # coins follow one another and join one pass over the shots.
+    "merged_coin_passes": """
+        R 0
+        MX 1 2 3
+        H 0
+        T 0
+        CX rec[-3] 0
+        T 0
+        CX rec[-2] 0
+        T 0
+        CX rec[-1] 0
+        T 0
+        H 0
+        M 0
+        DETECTOR rec[-1]
+    """,
+    # NOTE: the second T undoes the first for a coin of 1, so that lane's
+    # measurement is certain.
+    "certain_outcome": """
+        R 0
+        MX 1
+        H 0
+        T 0
+        CX rec[-1] 0
+        T 0
+        H 0
+        M 0
+        DETECTOR rec[-1]
+    """,
     # NOTE: two signs read one coin and different key bits, so the second
     # coordinate is the parity of two key bits (reduced on the coin).
     "multi_bit_coordinate": """

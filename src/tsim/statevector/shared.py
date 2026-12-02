@@ -70,6 +70,7 @@ from tsim.statevector.program import (
     ROTATE,
     ROTATE_DIAG,
     StatevectorComponent,
+    Tape,
 )
 from tsim.utils.kernels import jit, kernel
 from tsim.utils.linalg import find_basis
@@ -205,6 +206,20 @@ def key_basis(component: StatevectorComponent) -> KeyBasis:
     return KeyBasis(rows, coords)
 
 
+def _rotation_factors(tape: Tape) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return each action's ``i_power``, ``factor`` and ``coupling`` (``LaneProgram``)."""
+    quarter_turns = [
+        int(x & z).bit_count() & 3
+        for x, z in zip(tape.x_mask, tape.z_mask, strict=True)
+    ]
+    i_power = np.array([_I_POWERS[q] for q in quarter_turns], dtype=np.complex128)
+    cos, sin = tape.cos, tape.sin
+    coupling = -1j * sin * i_power
+    # NOTE: _rotate_range mixes pairs with a real or an imaginary coupling alone.
+    assert np.all((coupling.real == 0) | (coupling.imag == 0))
+    return i_power, np.stack([cos - 1j * sin, cos + 1j * sin], axis=1), coupling
+
+
 def lane_program(
     component: StatevectorComponent,
     key: KeyBasis,
@@ -286,15 +301,7 @@ def lane_program(
     for j, symbol in enumerate(coin_symbols):
         coin_pattern[j, local_bit[output_bits[:, symbol]]] = True
 
-    quarter_turns = [
-        int(x & z).bit_count() & 3
-        for x, z in zip(tape.x_mask, tape.z_mask, strict=True)
-    ]
-    i_power = np.array([_I_POWERS[q] for q in quarter_turns], dtype=np.complex128)
-    cos, sin = tape.cos, tape.sin
-    coupling = -1j * sin * i_power
-    # NOTE: _rotate_range mixes pairs with a real or an imaginary coupling alone.
-    assert np.all((coupling.real == 0) | (coupling.imag == 0))
+    i_power, factor, coupling = _rotation_factors(tape)
     lane_branch = np.where(splits, lane_bit[np.maximum(branch, 0)], -1)
     return LaneProgram(
         width=component.width,
@@ -303,7 +310,7 @@ def lane_program(
         x_mask=tape.x_mask,
         z_mask=tape.z_mask,
         pivot=tape.pivot,
-        cos=cos,
+        cos=tape.cos,
         key_start=key_start,
         key_words=key_words,
         ps_word=ps_word.astype(np.int64),
@@ -324,7 +331,7 @@ def lane_program(
         ready=ready.astype(np.int64),
         coin_pattern=pack_bits(coin_pattern, len(out_words)),
         i_power=i_power,
-        factor=np.stack([cos - 1j * sin, cos + 1j * sin], axis=1),
+        factor=factor,
         coupling=coupling,
     )
 
@@ -685,15 +692,7 @@ def sharing_program(
     scan_col = np.full((len(scan_word), 64), -1, dtype=np.int64)
     scan_col[where, col_bit] = np.arange(len(col_word))
 
-    quarter_turns = [
-        int(x & z).bit_count() & 3
-        for x, z in zip(tape.x_mask, tape.z_mask, strict=True)
-    ]
-    i_power = np.array([_I_POWERS[q] for q in quarter_turns], dtype=np.complex128)
-    cos, sin = tape.cos, tape.sin
-    coupling = -1j * sin * i_power
-    # NOTE: _rotate_range mixes pairs with a real or an imaginary coupling alone.
-    assert np.all((coupling.real == 0) | (coupling.imag == 0))
+    i_power, factor, coupling = _rotation_factors(tape)
     coin_byte, coin_lo, coin_span, coin_offset, coin_table = _coin_table(
         pack_bits(flips, len(out_words))
     )
@@ -704,9 +703,9 @@ def sharing_program(
         x_mask=np.asarray(tape.x_mask, dtype=np.int64),
         z_mask=np.asarray(tape.z_mask, dtype=np.int64),
         pivot=np.asarray(tape.pivot, dtype=np.int64),
-        cos=cos,
+        cos=tape.cos,
         i_power=i_power,
-        factor=np.stack([cos - 1j * sin, cos + 1j * sin], axis=1),
+        factor=factor,
         coupling=coupling,
         sign_row=pack_bits(signs, lane_words),
         sign_const=tape.sign_const.astype(np.int64),
@@ -1744,8 +1743,8 @@ def run_lanes(
                         count[r] -= 1
                         died += 1
                     continue
-                if mark[r] == 0:
-                    continue
+                # NOTE: a bucket shot reads 1 in the f-part of a tested output,
+                # so if it passes, its lane fails that output: the lane dies.
                 if count[r] == 1 and child_of[r] < 0:
                     # NOTE: the lane's only shot survives, so the lane does.
                     mark[r] = 0
