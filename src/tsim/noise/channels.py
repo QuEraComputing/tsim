@@ -314,7 +314,8 @@ def xor_convolve(probs_a: np.ndarray, probs_b: np.ndarray) -> np.ndarray:
     # worth the complexity. On both paths, each outcome o adds its terms
     # P(A=a) * P(B=a^o) to 0 in order of a, as a double loop over a and b does:
     # in plain Python for few outcomes, where NumPy's overhead dominates, and
-    # otherwise row by row over the products gathered by ``_xor_gather``.
+    # otherwise row by row over the products gathered by ``_xor_gather``. Both
+    # multiply in float64, float32 inputs too (Tsim's channels are float64).
     if n <= 8:
         b_probs = probs_b.tolist()
         result = [0.0] * n
