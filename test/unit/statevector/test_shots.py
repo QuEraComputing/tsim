@@ -107,7 +107,7 @@ def test_packed_columns_match_packbits(columns, kernel):
         shots_module._pack(PARALLEL_WORK, words, runs, result)
     elif kernel == "python":
         result = np.empty_like(expected)
-        shots_module._pack.py_func(words, runs, result)
+        vars(shots_module._pack)["py_func"](words, runs, result)
     else:
         result = packed_columns(words, columns)
         # NOTE: rows of just their bytes, which hold nothing else alive.
