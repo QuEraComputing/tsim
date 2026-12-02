@@ -44,6 +44,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   no longer run components with a single output without compiling them. A
   20-qubit Clifford circuit with `strategy="cat5"` samples 8 times faster and its
   first call takes 1.1 s instead of 1.8 s. Seeded samples are unchanged.
+- Samplers of circuits with many detectors per round compile faster: the
+  detector sampler of 15-to-1 distillation at d=9 (14,832 detectors) compiles in
+  3.5 s instead of 6.4 s, and that of end-to-end cultivation at d=5 1.17 times
+  faster. Detector columns are now reserved in near-linear time instead of
+  quadratic time, and Python's garbage collector is paused while a sampler
+  compiles and then left as it was before. Seeded samples are unchanged.
 
 ## [1.1.0] - 2026-11-12
 
