@@ -2,7 +2,7 @@ import numba
 import numpy as np
 import pytest
 
-from tsim.utils.rng import log1m, next_skip, splitmix64
+from tsim.utils.rng import GOLDEN, fill_log1m, log1m, splitmix64
 
 
 @numba.njit
@@ -32,26 +32,30 @@ def test_log1m_edges():
 
 
 @numba.njit
-def _skip_counts(count, seed, log_keep):
-    state = np.uint64(seed)
-    zeros = 0
-    total = 0.0
-    for _ in range(count):
-        state, skip = next_skip(state, log_keep)
-        zeros += skip == 0.0
-        total += skip
-    return zeros, total
+def _stream_log1m(count, seed, index):
+    out = np.empty(count)
+    state = seed + np.uint64(index) * GOLDEN
+    for i in range(count):
+        state, z = splitmix64(state)
+        out[i] = log1m(z * 2.0**-64)
+    return out
+
+
+@pytest.mark.parametrize("count", [3, 300])
+def test_fill_log1m_reads_the_stream_at_an_index(count: int):
+    """Entry i is log1m of draw index + i of the stream, as splitmix64 reads it."""
+    out = np.empty(count)
+    fill_log1m(out, np.uint64(12345), 7)
+    np.testing.assert_array_equal(out, _stream_log1m(count, np.uint64(12345), 7))
 
 
 @pytest.mark.parametrize("p", [0.5, 1e-3])
-def test_next_skip_is_geometric(p: float):
+def test_fill_log1m_skips_are_geometric(p: float):
     """No failure before the first success with probability p; mean (1 - p) / p."""
     count = 400_000
-    zeros, total = _skip_counts(count, 11, np.log1p(-p))
-    assert abs(zeros / count - p) < 5 * np.sqrt(p * (1 - p) / count)
+    logs = np.empty(count)
+    fill_log1m(logs, np.uint64(11), 0)
+    skips = np.floor(logs * (1.0 / np.log1p(-p)))
+    assert abs(np.mean(skips == 0) - p) < 5 * np.sqrt(p * (1 - p) / count)
     mean, sigma = (1 - p) / p, np.sqrt(1 - p) / p
-    assert abs(total / count - mean) < 5 * sigma / np.sqrt(count)
-
-
-def test_next_skip_with_certain_success_is_zero():
-    assert next_skip(np.uint64(3), -np.inf)[1] == 0.0
+    assert abs(skips.mean() - mean) < 5 * sigma / np.sqrt(count)
