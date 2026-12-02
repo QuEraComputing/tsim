@@ -60,9 +60,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   components run (chunks of whole noise blocks), the shot words and each
   thread's lane amplitudes are reused across calls and chunks instead of
   allocated anew, and the shots that pass postselection are gathered on every
-  thread. On 8 threads, T-state cultivation at d=3 and d=5 samples 1.2 to 1.4
-  times faster, and a noise-free 10-qubit quantum-volume circuit 2.9 times
-  faster (1.3 times on one thread). Seeded samples are unchanged and still do
+  thread. On 8 threads, T-state cultivation at d=3 and d=5 samples 1.1 to 1.3
+  times faster, and a noise-free 10-qubit quantum-volume circuit 3.0 times
+  faster (1.4 times on one thread). Seeded samples are unchanged and still do
   not depend on the thread count or `batch_size`.
 
 ## [1.1.0] - 2026-11-12
