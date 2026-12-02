@@ -44,6 +44,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   no longer run components with a single output without compiling them. A
   20-qubit Clifford circuit with `strategy="cat5"` samples 8 times faster and its
   first call takes 1.1 s instead of 1.8 s. Seeded samples are unchanged.
+- **Lazy trajectory sharing on the CPU.** `strategy="active_statevector"` now
+  runs a chunk of shots as one shared state vector and splits it only where a
+  rotation depends on a shot's noise or on a random measurement, instead of
+  splitting the shots up front by their noise and at every random measurement
+  that a rotation or a postselected detector reads. Random measurements that
+  change no amplitude stay per-shot coin flips, and postselected detectors
+  discard shots one by one. Circuits whose noise reaches many rotations gain
+  the most: on one core, the state vectors of fold-transversal T-state
+  cultivation at d=5 with every detector postselected take about 20 ns per
+  shot instead of about 210 ns. Seeded samples are unchanged.
 
 ## [1.1.0] - 2026-11-12
 

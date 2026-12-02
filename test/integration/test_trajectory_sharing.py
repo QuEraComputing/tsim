@@ -3,6 +3,7 @@
 from test.helpers.gen import gen_stim_circuit
 from test.helpers.statevector import (
     CIRCUITS,
+    SHARING_CIRCUITS,
     assert_counts_match,
     set_sharing,
     shot_sampler,
@@ -214,10 +215,11 @@ def threads():
 
 @pytest.mark.parametrize("postselect", [False, True])
 @pytest.mark.parametrize("reference", [False, True])
+@pytest.mark.parametrize("text", [GHZ_WITH_DIRECT_DETECTOR, *SHARING_CIRCUITS.values()])
 def test_samples_depend_on_neither_threads_nor_batches_nor_sharing(
-    postselect, reference, threads
+    text, postselect, reference, threads
 ):
-    circuit = Circuit(GHZ_WITH_DIRECT_DETECTOR)
+    circuit = Circuit(text)
     mask = np.ones(circuit.num_detectors, dtype=bool) if postselect else None
 
     def sample(count, batch_size, sharing):

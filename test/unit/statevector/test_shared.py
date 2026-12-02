@@ -2,7 +2,9 @@ import itertools
 from dataclasses import replace
 from test.helpers.statevector import (
     CIRCUITS,
+    SHARING_CIRCUITS,
     assert_matches_distribution,
+    component_lane_program,
     component_program,
     f_patterns,
     output_indices,
@@ -13,6 +15,7 @@ from test.helpers.statevector import (
     sample_lanes,
 )
 
+import numba
 import numpy as np
 import pytest
 import stim
@@ -26,14 +29,16 @@ NAMES = [
     "midcircuit_feedforward",
     "two_components",
     "clifford_component",
+    "classical_wiring",
     "rotations",
     "injection_check",
     "t_interference",
+    *SHARING_CIRCUITS,
 ]
 
 
 def _compiled(name):
-    yield from _compiled_text(CIRCUITS[name])
+    yield from _compiled_text({**CIRCUITS, **SHARING_CIRCUITS}[name])
 
 
 def _compiled_text(text):
@@ -143,6 +148,11 @@ def test_pruning_keeps_exactly_the_shots_an_unpruned_run_accepts(name, flip, sha
     for planned, component_layout, compiled in _compiled(name):
         postselected = np.ones(compiled.num_outputs, dtype=bool)
         postselected[-1] = False
+        # NOTE: a coin that only postselected outputs read is drawn as a lone
+        # coin under postselection and packed without it, as the GPU tapes draw.
+        lone = component_program(compiled, postselected)[1].lone_slot
+        if len(lone) != len(component_program(compiled)[1].lone_slot):
+            continue
         flipped = np.full(compiled.num_outputs, flip)
         f_params = _f_params(component_layout, f_patterns(planned.num_f, 3), 4_000)
         pruned, _, stats = sample_lanes(
@@ -172,6 +182,110 @@ def test_a_seed_gives_its_samples_whatever_shares_its_lanes(name):
         np.testing.assert_array_equal(np.vstack([head, tail]), first)
         other, _, _ = sample_lanes(compiled, f_params, 14, True, postselected)
         assert not np.array_equal(first, other)
+
+
+def _paths(compiled):
+    """Return the paths of ``run_lanes`` that a component takes, all postselected."""
+    _, free = component_program(compiled)
+    _, masked = component_program(compiled, np.ones(compiled.num_outputs, bool))
+    found = set()
+    sparse = ~masked.dense
+    if masked.dense.any():
+        found.add("coordinate of coins")
+    if sparse.any():
+        found.add("coordinate of key bits")
+    if (np.diff(masked.coord_col_start)[sparse] > 1).any():
+        found.add("coordinate of several key bits")
+    tested = np.diff(masked.tests) > 0
+    if (tested & masked.dense_test).any():
+        found.add("test of coins")
+    if (tested & ~masked.dense_test).any():
+        found.add("test of f-parts and outcomes")
+    if tested[0]:
+        found.add("test before the first action")
+    if len(masked.lone_slot) > len(free.lone_slot):
+        found.add("coin read by postselected outputs alone")
+    if free.packed_words:
+        found.add("packed coin")
+    if compiled.tape.output_const.any():
+        found.add("output constant")
+    return found
+
+
+def test_the_test_circuits_take_every_path_of_the_executor():
+    found = set().union(
+        *(_paths(compiled) for name in NAMES for _, _, compiled in _compiled(name))
+    )
+    assert found == {
+        "coordinate of coins",
+        "coordinate of key bits",
+        "coordinate of several key bits",
+        "test of coins",
+        "test of f-parts and outcomes",
+        "test before the first action",
+        "coin read by postselected outputs alone",
+        "packed coin",
+        "output constant",
+    }
+
+
+@pytest.mark.parametrize("share", [True, False])
+def test_a_dying_lane_keeps_the_shots_that_their_f_part_saves(share):
+    ((planned, component_layout, compiled),) = _compiled("rescue")
+    postselected = np.ones(1, dtype=bool)
+    assert _paths(compiled) >= {"test of f-parts and outcomes"}
+    shots_each = 10_000
+    f_params = _f_params(component_layout, [(0,), (1,)], shots_each)
+    samples, _, stats = sample_lanes(compiled, f_params, 2, share, postselected)
+    for i, f in enumerate([(0,), (1,)]):
+        rows = slice(i * shots_each, (i + 1) * shots_each)
+        expected = _postselected_distribution(
+            plan_distribution(planned, f), postselected
+        )
+        _assert_counts(samples[rows], ~stats["alive"][rows], expected)
+    # NOTE: a shot with the error survives where it drew outcome 1, which its
+    # lane's part of the output reads: the lane dies and rescues it.
+    assert stats["alive"][shots_each:].any()
+
+
+@pytest.mark.skipif(numba.get_num_threads() == 1, reason="needs numba threads")
+@pytest.mark.parametrize("postselect", [False, True])
+def test_the_parallel_compilation_gives_the_serial_samples(postselect):
+    for name in NAMES:
+        for planned, component_layout, compiled in _compiled(name):
+            postselected = np.full(compiled.num_outputs, postselect)
+            f_params = _f_params(component_layout, f_patterns(planned.num_f, 3), 500)
+            serial, deviation, stats = sample_lanes(
+                compiled, f_params, 4, postselected=postselected, work=0
+            )
+            # NOTE: work from PARALLEL_WORK on picks the parallel compilation,
+            # whose amplitude loops then run in parallel chunks.
+            parallel, other, more = sample_lanes(
+                compiled,
+                f_params,
+                4,
+                postselected=postselected,
+                work=1 << 62,
+                parallel_work=1,
+            )
+            np.testing.assert_array_equal(parallel, serial)
+            np.testing.assert_array_equal(more["alive"], stats["alive"])
+            assert other == deviation
+
+
+@pytest.mark.parametrize("name", NAMES)
+def test_samples_do_not_depend_on_what_the_scratch_held(name):
+    for planned, component_layout, compiled in _compiled(name):
+        postselected = np.ones(compiled.num_outputs, dtype=bool)
+        f_params = _f_params(component_layout, f_patterns(planned.num_f, 3), 500)
+        first, _, stats = sample_lanes(
+            compiled, f_params, 6, postselected=postselected, scratch_seed=1
+        )
+        second, _, more = sample_lanes(
+            compiled, f_params, 6, postselected=postselected, scratch_seed=2
+        )
+        np.testing.assert_array_equal(first, second)
+        np.testing.assert_array_equal(stats["alive"], more["alive"])
 
 
 def _in_ranges(kernel, amps, units, rng, *args):
@@ -346,20 +460,24 @@ def test_extents_and_reused_slots_do_not_change_the_samples(coherent, monkeypatc
 
 
 @pytest.mark.parametrize("postselect", [False, True])
-def test_lanes_split_only_for_the_outcomes_their_shots_draw(postselect):
+def test_lanes_split_only_for_the_coordinates_and_outcomes_of_their_shots(postselect):
     for name in NAMES:
         for planned, component_layout, compiled in _compiled(name):
             postselected = np.full(compiled.num_outputs, postselect)
             patterns = f_patterns(planned.num_f)
             f_params = _f_params(component_layout, patterns, 500)
             _, _, stats = sample_lanes(compiled, f_params, 3, postselected=postselected)
-            splits = int(component_program(compiled, postselected)[1].splits.sum())
-            assert stats["groups"] <= len(patterns)
-            assert stats["peak lanes"] <= min(len(f_params), stats["groups"] << splits)
+            program = component_program(compiled, postselected)[1]
+            bits = len(program.dense) + int((program.branch >= 0).sum())
+            assert stats["groups"] == 1
+            # NOTE: a pruning copies a dying lane for the shots it rescues, and
+            # then drops the lane.
+            assert stats["peak lanes"] <= min(len(f_params), 2 ** (bits + postselect))
             _, _, alone = sample_lanes(
                 compiled, f_params, 3, share=False, postselected=postselected
             )
-            assert alone["groups"] == len(f_params)
+            # NOTE: a lane of one shot never splits.
+            assert alone["groups"] == alone["peak lanes"] == len(f_params)
 
 
 def test_shots_whose_lanes_all_die_are_still_sampled():
@@ -411,10 +529,14 @@ def _noiseless_rotations(width=6, layers=8):
 
 @pytest.mark.parametrize("name", [*NAMES, "long_prefix"])
 def test_the_common_prefix_runs_the_leading_shared_rotations(name):
-    text = _noiseless_rotations() if name == "long_prefix" else CIRCUITS[name]
+    text = (
+        _noiseless_rotations()
+        if name == "long_prefix"
+        else {**CIRCUITS, **SHARING_CIRCUITS}[name]
+    )
     starts = []
     for planned, _, compiled in _compiled_text(text):
-        _, program = component_program(compiled)
+        _, program = component_lane_program(compiled)
         assert len(program.kind) == len(planned.actions)
         start, amps = shared.common_prefix(program)
         starts.append(start)
