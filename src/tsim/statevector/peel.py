@@ -11,7 +11,10 @@ become forgotten measurements at the start (``pbc._with_commutant_measurements``
 which keep their directions out of the array. Clifft (arXiv:2604.27058) narrows
 such circuits similarly, by pulling determined measurements back through the
 rotations. On code-switching circuits whose detectors follow hundreds of
-commuting π/8 rotations, the active width drops from 26 to 7.
+commuting π/8 rotations, the active width drops from 26 to 7. Measured as soon
+as its rotations have run, a determined output can also narrow the array, by
+freeing their directions for later rotations, so ``plan_component`` keeps the
+unpeeled ops when they schedule narrower.
 
 Only the rotations ``F`` that anticommute with ``O`` act on it. If each one
 commutes with the rotations before it, ``U† O U = ∏_{j∈F} exp(2iθ_j σ_j P_j) O``
@@ -25,10 +28,10 @@ with ``m = |F|``. A term is nonzero only if ``P_S`` has the X part of ``O``: ``S
 runs over an affine space ``S_0 ⊕ span(b_1 … b_d)`` over GF(2). The product
 ``P_b`` of a kernel vector ``b`` is a diagonal Pauli ``±Z^z`` that commutes with
 ``O`` (it commutes with every ``P_j``, so ``z`` is orthogonal to their X parts,
-which sum to that of ``O``), so ``|b|`` is even. Each term is then ``±1`` with the sign
-``(-1)^q(g)`` of a quadratic form ``q`` of the coordinates ``g`` of ``S``
-(``_phase_form``), and ``Σ_g (-1)^q(g)`` is 0 or ``±2^r`` (``_exponential_sum``).
-So ``v`` is exact, and its cost is polynomial in ``m``.
+which sum to that of ``O``), so ``|b|`` is even. Each term is then ``±1`` with
+the sign ``(-1)^q(g)`` of a quadratic form ``q`` of the coordinates ``g`` of
+``S`` (``_phase_form``), and ``Σ_g (-1)^q(g)`` is 0 or ``±2^r``
+(``_exponential_sum``). So ``v`` is exact, and its cost is polynomial in ``m``.
 """
 
 from __future__ import annotations
@@ -85,9 +88,10 @@ def peel_determined_outputs(ops: PauliOps) -> PauliOps:
         & ~(acting & ~usable).any(axis=1)
         & (acting.sum(axis=1) % 2 == 0)
     )
-    if candidates.any():
-        follows = np.tril(anticommute(x, z, x, z), -1).any(axis=1)
-        candidates &= ~(acting & follows).any(axis=1)
+    if not candidates.any():
+        return ops
+    follows = np.tril(anticommute(x, z, x, z), -1).any(axis=1)
+    candidates &= ~(acting & follows).any(axis=1)
     paulis = _paulis(ops.x, ops.z)
     # NOTE: s_j = -1 when exactly one of the sign and the angle is negative.
     negative = ops.sign[:, 0] != (ops.angle < 0)

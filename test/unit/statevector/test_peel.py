@@ -36,6 +36,7 @@ from tsim.statevector.peel import (
     _paulis,
     peel_determined_outputs,
 )
+from tsim.statevector.schedule import schedule
 
 Distribution = dict[tuple[int, ...], float]
 
@@ -305,6 +306,57 @@ def test_rotations_by_other_angles_are_not_peeled():
         ops.kind, ops.x, ops.z, np.where(ops.angle == 0, 0, 0.3), ops.sign, ops.slot
     )
     assert peel_determined_outputs(rotated) is rotated
+
+
+def _ops(rotations: list[tuple[str, float, int]], outputs: list[tuple[str, int]]):
+    """Return ``PauliOps`` of signed rotations, then outputs, from Pauli letters."""
+    paulis = [p for p, *_ in rotations] + [p for p, _ in outputs]
+    x = np.array([[c in "XY" for c in p] for p in paulis])
+    z = np.array([[c in "ZY" for c in p] for p in paulis])
+    num_rotations, num_outputs = len(rotations), len(outputs)
+    signs = [s for *_, s in rotations] + [s for _, s in outputs]
+    return _with_commutant_measurements(
+        PauliOps(
+            kind=np.array([ROTATION] * num_rotations + [MEASUREMENT] * num_outputs),
+            x=x,
+            z=z,
+            angle=np.array([a for _, a, _ in rotations] + [0.0] * num_outputs),
+            sign=np.array(signs, dtype=bool)[:, None],
+            slot=np.array([-1] * num_rotations + list(range(num_outputs))),
+        )
+    )
+
+
+def test_the_unpeeled_ops_are_kept_when_they_schedule_narrower():
+    # NOTE: the IY rotations cancel, so ZZ is determined; measured right after
+    # them, it frees their direction for the YY and ZZ rotations, which the
+    # (trivial) commutant of the peeled ops does not make up for.
+    t = pi / 8
+    ops = _ops(
+        [
+            ("IY", t, 0),
+            ("YY", -t, 0),
+            ("ZI", -t, 0),
+            ("ZI", t, 1),
+            ("IY", -t, 0),
+            ("YY", -t, 0),
+            ("ZZ", -t, 0),
+        ],
+        [("YX", 0), ("ZZ", 1)],
+    )
+    peeled = peel_determined_outputs(ops)
+    assert _peeled_outputs(peeled) == [1]
+    assert schedule(peeled).width > schedule(ops).width == 1
+    chosen, scheduled = program._schedule_peeled(ops)
+    assert chosen is ops
+    assert scheduled.width == 1
+
+
+def test_the_peeled_ops_are_kept_when_they_schedule_no_wider():
+    ops = _component_ops("identity")
+    chosen, scheduled = program._schedule_peeled(ops)
+    assert _peeled_outputs(chosen) == [0, 1, 2, 3]
+    assert scheduled.width == 0
 
 
 @pytest.mark.parametrize("name", sorted(CIRCUITS))

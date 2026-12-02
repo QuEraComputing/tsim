@@ -1,10 +1,10 @@
 """Compilation of one component for ``strategy="active_statevector"``.
 
 ``plan_component`` reads the Pauli ops off the component, measures its
-determined outputs as the identity (``peel``), schedules and plans them;
-``lower`` turns the plan into the NumPy arrays of a ``StatevectorComponent``:
-an action tape that ``shared.run_lanes`` runs, and the outputs as parities of
-the symbols the tape leaves behind.
+determined outputs as the identity (``peel``) unless that widens the schedule,
+schedules and plans them; ``lower`` turns the plan into the NumPy arrays of a
+``StatevectorComponent``: an action tape that ``shared.run_lanes`` runs, and the
+outputs as parities of the symbols the tape leaves behind.
 """
 
 from __future__ import annotations
@@ -17,10 +17,10 @@ import numpy as np
 from zxparam import Graph
 
 from tsim.core.params import ParamLayout
-from tsim.statevector.pbc import ComponentLayout, read_pauli_ops
+from tsim.statevector.pbc import ComponentLayout, PauliOps, read_pauli_ops
 from tsim.statevector.peel import peel_determined_outputs
 from tsim.statevector.plan import MeasureActive, MeasureDormant, Plan, Rotate, plan
-from tsim.statevector.schedule import schedule
+from tsim.statevector.schedule import Schedule, schedule
 
 ROTATE_DIAG = 0
 ROTATE = 1
@@ -114,7 +114,7 @@ def plan_component(
 ) -> tuple[Plan, ComponentLayout]:
     """Read the Pauli ops of one non-direct component, schedule and plan them.
 
-    Determined outputs are measured as the identity first (``peel``).
+    Determined outputs are measured as the identity first (``_schedule_peeled``).
 
     Raises:
         ValueError: If the component cannot be read as Pauli ops or the
@@ -130,8 +130,7 @@ def plan_component(
             "strategy='active_statevector' could not read the component with outputs "
             f"{outputs}: {error}. {STABILIZER_RANK_HINT}"
         ) from error
-    ops = peel_determined_outputs(ops)
-    scheduled = schedule(ops)
+    ops, scheduled = _schedule_peeled(ops)
     if scheduled.width > MAX_WIDTH:
         raise ValueError(
             f"strategy='active_statevector' needs {scheduled.width} active qubits for the "
@@ -149,6 +148,23 @@ def plan_component(
         if _shot_work(later) < _shot_work(planned):
             planned = later
     return planned, component_layout
+
+
+def _schedule_peeled(ops: PauliOps) -> tuple[PauliOps, Schedule]:
+    """Return the ops to plan, with determined outputs peeled, and their schedule.
+
+    Measured as soon as its rotations have run, a determined output frees their
+    directions for later rotations, which the commutant measurements of the
+    peeled ops need not make up for, so the unpeeled ops are kept if they
+    schedule narrower.
+    """
+    peeled = peel_determined_outputs(ops)
+    scheduled = schedule(peeled)
+    if peeled is not ops:
+        unpeeled = schedule(ops)
+        if unpeeled.width < scheduled.width:
+            return ops, unpeeled
+    return peeled, scheduled
 
 
 def _shot_work(planned: Plan) -> int:
