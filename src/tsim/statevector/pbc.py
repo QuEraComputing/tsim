@@ -100,8 +100,9 @@ def anticommute(
     """
     if x2.ndim == 1:
         # NOTE: against one Pauli, which the scheduler asks for every op it
-        # tries, counting the overlaps costs up to half as much as a product of
-        # float copies. A sum in uint8 wraps modulo 256, which keeps its parity.
+        # tries, counting the overlaps costs as much as a product of float
+        # copies on small groups and a third less on large ones. A sum in uint8
+        # wraps modulo 256, which keeps its parity.
         overlaps = (x1 & z2) ^ (z1 & x2)
         return overlaps.sum(axis=-1, dtype=np.uint8) & 1 == 1
     # NOTE: one product of the stacked parts, its count taken mod 2 as an
