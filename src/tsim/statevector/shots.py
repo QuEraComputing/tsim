@@ -222,13 +222,14 @@ def _unpack(words, runs, width, out):
 
 @kernel
 def _pack(words, runs, out):
-    """Write each shot's runs of output bits to its row of words in ``out``, in order.
+    """Write each shot's runs of output bits to its row of bytes in ``out``, in order.
 
     Run ``(bit, length)`` holds bits ``bit … bit+length-1``, and a row holds its
     runs in order from bit 0, with zeros past them, so its bytes are the bits as
-    ``np.packbits`` packs them in little order.
+    ``np.packbits`` packs them in little order. Bits move 64 at a time.
     """
     num_rows, num_words = words.shape
+    num_bytes = out.shape[1]
     for s in numba.prange(num_rows):
         target = 0
         bits, filled = np.uint64(0), 0
@@ -246,11 +247,13 @@ def _pack(words, runs, out):
                 bit += take
                 length -= take
                 if filled == 64:
-                    out[s, target] = bits
-                    target += 1
+                    for i in range(8):
+                        out[s, target + i] = bits >> np.uint64(8 * i) & np.uint64(0xFF)
+                    target += 8
                     bits, filled = np.uint64(0), 0
-        if filled:
-            out[s, target] = bits
+        # NOTE: the last bytes of a row, which may be fewer than 8.
+        for i in range(num_bytes - target):
+            out[s, target + i] = bits >> np.uint64(8 * i) & np.uint64(0xFF)
 
 
 @jit
@@ -374,12 +377,13 @@ def packed_columns(words: np.ndarray, columns: np.ndarray) -> np.ndarray:
     """Return the output bits ``columns`` of every shot as ``np.packbits`` packs them.
 
     Bits are in little order, and runs of consecutive columns move 64 bits at a
-    time. The result is a view of whole words, one row per shot.
+    time. The rows hold just their bytes, so a few columns of many shots stay
+    small.
     """
     columns = np.asarray(columns, dtype=np.int64)
-    out = np.empty((len(words), -(-len(columns) // 64)), dtype=np.uint64)
+    out = np.empty((len(words), -(-len(columns) // 8)), dtype=np.uint8)
     _pack(len(words) * len(columns), words, _runs(columns), out)
-    return out.view(np.uint8)[:, : -(-len(columns) // 8)]
+    return out
 
 
 def read_outputs(

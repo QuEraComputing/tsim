@@ -35,8 +35,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Bit-packed outputs that are not the leading detectors, such as the
   observables of `separate_observables=True` or the rows of
   `prepend_observables=True`, are packed straight from the shot words instead
-  of through booleans: reading them is 3.6–6.8x faster on one thread and up to
-  22x on eight. Samples are unchanged.
+  of through booleans: reading them is 2.9–5.1x faster on one thread and up to
+  11x on eight. Samples are unchanged.
 - Parametric gate tags are now written in the positional form, which is the
   Tsim instruction itself: `R_X(0.1) 0` becomes `I[R_X(0.1)] 0` and
   `U3(0.1, 0.2, 0.3) 0` becomes `I[U3(0.1, 0.2, 0.3)] 0` (angles in units of

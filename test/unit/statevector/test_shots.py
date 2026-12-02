@@ -102,11 +102,12 @@ def test_packed_columns_match_packbits(columns, parallel):
     columns = np.array(columns, dtype=np.int64)
     expected = np.packbits(bits[:, columns], axis=1, bitorder="little")
     if parallel:
-        out = np.empty((len(words), -(-len(columns) // 64)), dtype=np.uint64)
-        shots_module._pack(PARALLEL_WORK, words, shots_module._runs(columns), out)
-        result = out.view(np.uint8)[:, : expected.shape[1]]
+        result = np.empty_like(expected)
+        shots_module._pack(PARALLEL_WORK, words, shots_module._runs(columns), result)
     else:
         result = packed_columns(words, columns)
+        # NOTE: rows of just their bytes, which hold nothing else alive.
+        assert result.flags.c_contiguous and result.base is None
     assert result.dtype == np.uint8
     np.testing.assert_array_equal(result, expected)
 
