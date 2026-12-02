@@ -101,6 +101,8 @@ def kernel(function: Callable) -> Callable:
             return parallel(*args)
 
     run.__doc__ = function.__doc__
+    # NOTE: coverage cannot see inside numba kernels, so tests also run them as Python.
+    run.py_func = function  # pyright: ignore[reportFunctionMemberAccess]
     return run
 
 
