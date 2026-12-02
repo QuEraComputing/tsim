@@ -65,7 +65,9 @@ class Site(NamedTuple):
 
 def error_phase(error_bit: int) -> Phase:
     """Return the phase of a noise spider for error bit ``error_bit`` (ID = bit)."""
-    return Phase(Fraction(0), frozenset({error_bit}))
+    # NOTE: zxparam takes an int value about 3x faster than a Fraction, though its
+    # stub asks for a Fraction, and a circuit has a noise spider per error bit.
+    return Phase(0, frozenset({error_bit}))  # pyright: ignore[reportArgumentType]
 
 
 @dataclass

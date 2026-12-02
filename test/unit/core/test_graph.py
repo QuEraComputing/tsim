@@ -15,7 +15,7 @@ from zxparam import Domain, VertexType
 from zxparam.phase import Bit, Phase
 
 from tsim.circuit import Circuit
-from tsim.core.builder import GraphBuilder
+from tsim.core.builder import GraphBuilder, error_phase
 from tsim.core.graph import prepare_graph, transform_error_basis
 from tsim.core.parse import parse_stim_circuit
 
@@ -369,6 +369,12 @@ def test_annotations_take_the_first_free_column_before_their_records():
     # NOTE: without records, an annotation goes after the last one.
     assert [g.col(v) for v in builder.detectors] == [0.5, 1.5, 2.5, 3.5, 6.5, 7.5]
     assert [g.col(v) for v in builder.observables] == [5.5, 4.5]
+
+
+def test_error_phase_is_the_phase_of_a_fraction_zero():
+    phase = error_phase(3)
+    assert phase == Phase(Fraction(0), frozenset({3}))
+    assert type(phase.value) is Fraction
 
 
 def _stepped_columns(starts: list[float | None]) -> list[float]:
