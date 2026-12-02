@@ -56,8 +56,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   sampling tables are built by numba kernels instead of Python loops. The
   detector sampler of the end-to-end d=5
   [magic state cultivation](https://arxiv.org/abs/2409.17595) circuit compiles
-  in 2.1 s instead of 3.6 s, and that of a d=9 15-to-1 distillation circuit of
-  [Cain et al.](https://arxiv.org/abs/2505.13587) in 6.1 s instead of 7.0 s.
+  in 1.9 s instead of 2.8 s, and that of a d=9 15-to-1 distillation circuit of
+  [Cain et al.](https://arxiv.org/abs/2505.13587) in 5.2 s instead of 6.2 s.
   The tables, and so the samples of a seed, are unchanged.
 
 ## [1.1.0] - 2026-11-12
