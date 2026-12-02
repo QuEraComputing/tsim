@@ -94,16 +94,20 @@ def test_noise_writes_each_outputs_f_part_and_each_key(name, rows):
         [140, *range(1, 70), 139, *range(100, 180)],
     ],
 )
-@pytest.mark.parametrize("parallel", [False, True])
-def test_packed_columns_match_packbits(columns, parallel):
+@pytest.mark.parametrize("kernel", ["serial", "parallel", "python"])
+def test_packed_columns_match_packbits(columns, kernel):
     rng = np.random.default_rng(len(columns))
     bits = rng.random((131, 192)) < 0.5
     words = np.ascontiguousarray(shared.pack_bits(bits, 3))
     columns = np.array(columns, dtype=np.int64)
     expected = np.packbits(bits[:, columns], axis=1, bitorder="little")
-    if parallel:
+    runs = shots_module._runs(columns)
+    if kernel == "parallel":
         result = np.empty_like(expected)
-        shots_module._pack(PARALLEL_WORK, words, shots_module._runs(columns), result)
+        shots_module._pack(PARALLEL_WORK, words, runs, result)
+    elif kernel == "python":
+        result = np.empty_like(expected)
+        shots_module._pack.py_func(words, runs, result)
     else:
         result = packed_columns(words, columns)
         # NOTE: rows of just their bytes, which hold nothing else alive.
