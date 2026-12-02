@@ -452,3 +452,25 @@ def test_a_component_whose_outputs_read_no_outcome_is_not_run(
         exact = {k: p for k, p in exact.items() if not (k[0] or k[1])}
         exact = {k: p / sum(exact.values()) for k, p in exact.items()}
     assert_matches_distribution(samples, exact)
+
+
+def test_a_skipped_component_is_screened_beside_one_that_runs():
+    # NOTE: qubit 4 reads T|+⟩ in its own component, which runs; the peeled
+    # outputs of the other component are screened before it.
+    text = _stim(CIRCUITS["noisy_readout"]) + "\nRX 4\nT 4\nMX 4\nDETECTOR rec[-1]"
+    sampler = Circuit(text).compile_detector_sampler(seed=5)
+    layout = shot_sampler(sampler).layout
+    assert len(layout.components) == 1
+    assert layout.noise_only.tolist() == [True, True, True, False, True]
+    mask = np.array([True, False, False, True])
+    samples = sampler.sample(40_000, append_observables=True, postselection_mask=mask)
+    one = np.sin(pi / 8) ** 2
+    exact = {
+        (*key[:3], bit, key[3]): p * (one if bit else 1 - one)
+        for key, p in _dense(CIRCUITS["noisy_readout"]).items()
+        for bit in (0, 1)
+    }
+    kept = {k: p for k, p in exact.items() if not (k[0] or k[3])}
+    total = sum(kept.values())
+    assert len(samples) == pytest.approx(40_000 * total, abs=5 * np.sqrt(40_000))
+    assert_matches_distribution(samples, {k: p / total for k, p in kept.items()})
