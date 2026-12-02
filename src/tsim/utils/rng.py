@@ -7,13 +7,12 @@ across threads.
 """
 
 from collections.abc import Callable
-from typing import cast
 
 import numpy as np
 from numba import types
 from numba.extending import intrinsic
 
-from tsim.utils.kernels import jit
+from tsim.utils.kernels import jit, lower_to
 
 GOLDEN = np.uint64(0x9E3779B97F4A7C15)
 _LN2_HI = 6.93147180369123816490e-01
@@ -32,6 +31,21 @@ def splitmix64(state: np.uint64) -> tuple[np.uint64, np.uint64]:
     z = (state ^ (state >> np.uint64(30))) * np.uint64(0xBF58476D1CE4E5B9)
     z = (z ^ (z >> np.uint64(27))) * np.uint64(0x94D049BB133111EB)
     return state, z ^ (z >> np.uint64(31))
+
+
+def _float_bits(x: float) -> np.uint64:
+    """Return the bits of the float ``x``."""
+    return np.float64(x).view(np.uint64)
+
+
+def _bits_float(bits: np.uint64) -> float:
+    """Return the float whose bits are ``bits``."""
+    return float(np.uint64(bits).view(np.float64))
+
+
+def _divide(a: float, b: float) -> float:
+    """Return ``a / b`` of two floats."""
+    return a / b
 
 
 def _bitcast(source, target) -> Callable:
@@ -56,12 +70,12 @@ def _divide_intrinsic(typingctx, a, b):
     return types.float64(types.float64, types.float64), codegen
 
 
-# NOTE: the casts only tell type checkers how the kernels call them.
-_float_bits = cast(Callable[[float], np.uint64], _bitcast(types.float64, types.uint64))
-_bits_float = cast(Callable[[np.uint64], float], _bitcast(types.uint64, types.float64))
-# NOTE: numba's division checks for a zero divisor, a branch that keeps LLVM
-# from vectorizing a loop over log1m.
-_divide = cast(Callable[[float, float], float], _divide_intrinsic)
+# NOTE: kernels compile these functions to the intrinsics; tests run the kernels
+# as Python (``py_func``) through the plain functions. Numba's division checks
+# for a zero divisor, a branch that keeps LLVM from vectorizing a loop over log1m.
+lower_to(_float_bits, _bitcast(types.float64, types.uint64))
+lower_to(_bits_float, _bitcast(types.uint64, types.float64))
+lower_to(_divide, _divide_intrinsic)
 
 
 @jit(contract=True)

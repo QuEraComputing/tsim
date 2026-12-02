@@ -59,3 +59,23 @@ def test_fill_log1m_skips_are_geometric(p: float):
     assert abs(np.mean(skips == 0) - p) < 5 * np.sqrt(p * (1 - p) / count)
     mean, sigma = (1 - p) / p, np.sqrt(1 - p) / p
     assert abs(skips.mean() - mean) < 5 * sigma / np.sqrt(count)
+
+
+def _python(kernel):
+    """Return a numba kernel's Python function, which coverage can see."""
+    return vars(kernel)["py_func"]
+
+
+def test_the_kernels_run_as_python():
+    """``log1m`` and ``fill_log1m`` as Python agree with their compiled forms."""
+    # NOTE: the compiled forms may fuse multiplies and adds, so allow a few ulp.
+    eps = 4 * np.finfo(np.float64).eps
+    # NOTE: the uint64 scalars wrap as they do in numba.
+    with np.errstate(over="ignore"):
+        for x in [0.0, 1e-300, 1e-9, 0.1, 0.29, 0.5, 0.9, 1.0 - 2.0**-53, 1.0]:
+            assert _python(log1m)(x) == pytest.approx(log1m(x), rel=eps, abs=0.0)
+        out = np.empty(300)
+        _python(fill_log1m)(out, np.uint64(12345), 7)
+    expected = np.empty(300)
+    fill_log1m(expected, np.uint64(12345), 7)
+    np.testing.assert_allclose(out, expected, rtol=eps)
