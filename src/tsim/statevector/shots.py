@@ -654,14 +654,18 @@ class ShotSampler:
         return scratch[:shots]
 
     def _give_words(self, words: np.ndarray) -> None:
-        """Keep shot words that nothing else views for later calls, if they fit."""
+        """Keep shot words that nothing else views for later calls, if they fit.
+
+        Of these and the words kept already, the larger stay.
+        """
         scratch = words if words.base is None else words.base
         if (
             scratch.shape[1:] == (self._layout.num_words,)
             and scratch.nbytes <= MAX_SCRATCH_BYTES
         ):
             with self._scratch_lock:
-                self._scratch = scratch
+                if self._scratch is None or len(self._scratch) < len(scratch):
+                    self._scratch = scratch
 
     def __getstate__(self) -> dict:
         """Pickle without the scratch words and their lock."""
@@ -758,8 +762,9 @@ class ShotSampler:
         alone, on parallel amplitude loops; otherwise as many chunks run at once
         as there are threads, if they fit in half of the free memory, and
         smaller ones, or fewer, if not. Chunks of a noise block or more hold
-        whole blocks, in no more chunks if they fit, so that each samples its
-        own noise.
+        whole blocks, so that each samples its own noise: rounded up if that
+        keeps their number and fits, or down if they run in several rounds
+        anyway.
         """
         fits = max(1, memory_budget() // self.bytes_per_shot())
         # NOTE: the least size outweighs a chunk's fixed cost; a wide component's
@@ -773,9 +778,14 @@ class ShotSampler:
         most = max(1, min(most, fits // workers))
         chunk = min(chunk, most)
         if chunk > _BLOCK_SHOTS and chunk % _BLOCK_SHOTS:
-            blocks = -(-shots // _BLOCK_SHOTS)
-            aligned = _BLOCK_SHOTS * -(-blocks // -(-shots // chunk))
-            chunk = aligned if aligned <= most else chunk - chunk % _BLOCK_SHOTS
+            count = -(-shots // chunk)
+            aligned = _BLOCK_SHOTS * -(-shots // (_BLOCK_SHOTS * count))
+            # NOTE: fewer chunks than threads would leave threads idle, which
+            # costs more than sampling the noise up front.
+            if aligned <= most and -(-shots // aligned) == count:
+                chunk = aligned
+            elif count > workers:
+                chunk -= chunk % _BLOCK_SHOTS
         return chunk, min(workers, -(-shots // chunk))
 
     def _run_chunk(

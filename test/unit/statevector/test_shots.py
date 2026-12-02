@@ -221,10 +221,13 @@ def test_a_wide_components_small_call_fills_every_thread():
 def test_chunks_of_a_noise_block_or_more_hold_whole_blocks():
     sampler = shot_sampler(Circuit(TWO_T_COMPONENTS).compile_detector_sampler(seed=1))
     shots = 10 * _BLOCK_SHOTS
-    # NOTE: rounded up without more chunks, or down to fit a batch.
+    # NOTE: rounded up into as many chunks, or down to fit a batch.
     assert sampler._schedule(shots, None, 3) == (4 * _BLOCK_SHOTS, 3)
     assert sampler._schedule(shots, 5000, 2) == (_BLOCK_SHOTS, 2)
     assert sampler._schedule(shots, 4000, 2) == (4000, 2)
+    # NOTE: not rounded up into fewer chunks than threads, which would idle some.
+    assert sampler._schedule(33_000, None, 8) == (4125, 8)
+    assert sampler._schedule(100_000, None, 24) == (4167, 24)
 
 
 @pytest.mark.parametrize("mask", [False, True])
@@ -360,6 +363,15 @@ def test_calls_match_whatever_the_reused_words_held(monkeypatch, postselect):
     monkeypatch.setattr(shots_module, "MAX_SCRATCH_BYTES", 0)
     for a, b in zip(reused, run(), strict=True):
         np.testing.assert_array_equal(a, b)
+
+
+def test_a_postselected_call_keeps_its_words_not_its_survivors():
+    sampler = Circuit(TWO_T_COMPONENTS).compile_detector_sampler(seed=1)
+    shots = shot_sampler(sampler)
+    assert shots.layout.num_words == shots.layout.output_words
+    kept = sampler.sample(1000, postselection_mask=np.array([True]))
+    assert 0 < len(kept) < 1000
+    assert shots._scratch is not None and len(shots._scratch) == 1000
 
 
 def test_compact_keeps_the_alive_rows_in_order():
