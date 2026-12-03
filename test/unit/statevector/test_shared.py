@@ -469,7 +469,9 @@ def test_lanes_split_only_for_the_coordinates_and_outcomes_of_their_shots(postse
             postselected = np.full(compiled.num_outputs, postselect)
             patterns = f_patterns(planned.num_f)
             f_params = _f_params(component_layout, patterns, 500)
-            _, _, stats = sample_lanes(compiled, f_params, 3, postselected=postselected)
+            _, _, stats = sample_lanes(
+                compiled, f_params, 3, postselected=postselected, bucket_cost=0
+            )
             program = component_program(compiled, postselected)[1]
             bits = len(program.dense) + int((program.branch >= 0).sum())
             assert stats["groups"] == 1
@@ -481,6 +483,55 @@ def test_lanes_split_only_for_the_coordinates_and_outcomes_of_their_shots(postse
             )
             # NOTE: a lane of one shot never splits.
             assert alone["groups"] == alone["peak lanes"] == len(f_params)
+
+
+@pytest.mark.parametrize("postselect", [False, True])
+def test_shots_grouped_by_key_give_the_samples_of_buckets(postselect):
+    # NOTE: a bucket cost of 0 never groups, a negative one always does, and
+    # small ones stop some groupings that find too many keys.
+    grouped = stopped = False
+    for name in NAMES:
+        for planned, component_layout, compiled in _compiled(name):
+            postselected = np.full(compiled.num_outputs, postselect)
+            f_params = _f_params(component_layout, f_patterns(planned.num_f, 5), 300)
+            samples, _, stats = sample_lanes(
+                compiled, f_params, 4, postselected=postselected, bucket_cost=0
+            )
+            for cost in (1, 4, -1):
+                other, _, more = sample_lanes(
+                    compiled, f_params, 4, postselected=postselected, bucket_cost=cost
+                )
+                np.testing.assert_array_equal(other, samples)
+                np.testing.assert_array_equal(more["alive"], stats["alive"])
+                grouped |= cost < 0 and more["groups"] > 1
+                stopped |= cost > 0 and more["groups"] == 1
+    assert grouped and stopped
+
+
+@pytest.mark.parametrize("compiled", [False, True])
+def test_shots_group_by_key_into_one_lane_per_key(compiled):
+    group = shared._group_keys if compiled else vars(shared._group_keys)["py_func"]
+    rng = np.random.default_rng(5)
+    keys = rng.integers(0, 2**63, (40, 2), dtype=np.uint64)
+    shots = 1000
+    which = rng.integers(0, len(keys), shots)
+    # NOTE: the key sits after a word of something else, and a dead shot is
+    # left out.
+    words = np.hstack(
+        [rng.integers(0, 2**63, (shots, 1), dtype=np.uint64), keys[which]]
+    )
+    live = np.flatnonzero(np.arange(shots) != 7)
+    n = len(live)
+    symbols = np.zeros((shots, 3), dtype=np.uint64)
+    code = np.full(shots, -1, dtype=np.int64)
+    count = np.zeros(shots, dtype=np.int64)
+    lanes = group(words, live, n, 1, 2, symbols, 1, code, count, n)
+    assert lanes == len(np.unique(which[live]))
+    np.testing.assert_array_equal(symbols[code[live], 1:], words[live, 1:])
+    assert code[7] == -1
+    np.testing.assert_array_equal(count[:lanes], np.bincount(code[live]))
+    # NOTE: past ``most`` lanes it gives up.
+    assert group(words, live, n, 1, 2, symbols, 1, code, count, lanes - 1) == -1
 
 
 def test_shots_whose_lanes_all_die_are_still_sampled():
@@ -578,8 +629,8 @@ def _python_kernels(monkeypatch):
 
 
 @pytest.mark.parametrize("postselect", [False, True])
-@pytest.mark.parametrize("share", [True, False])
-def test_the_executor_runs_alike_as_python(share, postselect, monkeypatch):
+@pytest.mark.parametrize(("share", "bucket_cost"), [(True, 0), (True, -1), (False, 0)])
+def test_the_executor_runs_alike_as_python(share, bucket_cost, postselect, monkeypatch):
     # NOTE: chunks of many shots, of one (whose lanes may all be certain or
     # their buckets empty) and of none.
     cases = []
@@ -591,7 +642,7 @@ def test_the_executor_runs_alike_as_python(share, postselect, monkeypatch):
                 cases.append((compiled, rows, postselected))
     seeds = range(3)
     expected = [
-        sample_lanes(c, f, seed, share, p, parallel_work=1)
+        sample_lanes(c, f, seed, share, p, parallel_work=1, bucket_cost=bucket_cost)
         for c, f, p in cases
         for seed in seeds
     ]
@@ -601,7 +652,7 @@ def test_the_executor_runs_alike_as_python(share, postselect, monkeypatch):
     monkeypatch.setattr(shared, "_POISON", True)
     with np.errstate(over="ignore", invalid="ignore"):
         got = [
-            sample_lanes(c, f, seed, share, p, parallel_work=1)
+            sample_lanes(c, f, seed, share, p, parallel_work=1, bucket_cost=bucket_cost)
             for c, f, p in cases
             for seed in seeds
         ]

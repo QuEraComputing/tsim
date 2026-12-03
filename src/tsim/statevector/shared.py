@@ -25,7 +25,10 @@ lanes that they add cost less than a pass of their own: no sign reads them
 before their rotation, so the samples stay the same. The others are *sparse*:
 they read key bits alone. Under sparse noise few shots have a key bit of 1, and
 each chunk lists them per key bit (its *buckets*), so a sparse coordinate visits
-only them.
+only them. When a sample of the chunk's shots shows that the buckets of the key
+would cost more than a lane per key from the start (many key bits of 1, narrow
+lanes), the chunk instead starts with the shots grouped by key, and a lane holds
+its key, from which it reads each sparse coordinate.
 
 Draws. At an active measurement every live shot of a lane whose outcome is
 random compares its own random number, drawn from a counter-based stream by its
@@ -87,6 +90,11 @@ _HALF = np.uint64(1 << 63)
 _PASS_COST = 8
 # NOTE: the most dense coordinates in one pass: a lane's codes per pattern.
 _MAX_DEPTH = 12
+# NOTE: a bucket entry or visit, or a shot of grouping by key, costs about this
+# many amplitude updates of a lane (``run_lanes``'s ``bucket_cost``).
+_BUCKET_COST = 8
+# NOTE: every this many live shots estimate the cost of the key's buckets.
+_SAMPLE_STRIDE = 16
 
 
 class LaneProgram(NamedTuple):
@@ -761,8 +769,9 @@ class LaneScratch(NamedTuple):
         ints: Rows of int64, an entry per shot or lane, ``(8, shots)``.
         codes: The map from codes to lanes, then outcome counts, two entries per
             lane, ``(2, 2 * shots)``.
-        wide: Each shot's coins, then each lane's bits and output words,
-            ``(shots, width)``.
+        wide: Each shot's coins, then each lane's bits and key, then its output
+            words, ``(shots, width)``; ``run_lanes`` reads them as contiguous
+            arrays of the chunk's shots.
         flags: A byte per shot, ``(shots,)``.
 
     """
@@ -775,7 +784,12 @@ class LaneScratch(NamedTuple):
 
 def scratch_width(program: SharingProgram) -> int:
     """Return the words per shot of ``LaneScratch.wide`` that ``program`` needs."""
-    return program.coin_words + program.lane_words + len(program.out_words)
+    return (
+        program.coin_words
+        + program.lane_words
+        + program.key_words
+        + len(program.out_words)
+    )
 
 
 def lane_scratch(shots: int, width: int) -> LaneScratch:
@@ -793,8 +807,8 @@ def lane_bytes(component: StatevectorComponent, key: KeyBasis) -> int:
 
     A lane holds a live shot, so that is two rows of amplitudes (the old and the
     new array while lanes grow), the shot's scratch (``lane_scratch``) with its
-    words at their widest, a bucket entry per key bit and output, and 128 bytes
-    of per-lane arrays.
+    words at their widest, a bucket entry per key bit and output, 4 entries of
+    the table that groups shots by key, and 128 bytes of per-lane arrays.
     """
     tape = component.tape
     amplitudes = 2 * 2**component.width * np.dtype(np.complex128).itemsize
@@ -803,12 +817,13 @@ def lane_bytes(component: StatevectorComponent, key: KeyBasis) -> int:
     # NOTE: at most a coordinate per key bit and coin.
     lane_words = max(1, -(-(len(key.rows) + coins + outcomes) // 64))
     coin_words = -(-coins // 64) + 1
+    key_words = -(-len(key.rows) // 64)
     out_words = len(
         np.unique(np.asarray(component.output_indices, dtype=np.int64) >> 6)
     )
-    scratch = 8 * (_SHOT_ROWS + 4 + lane_words + coin_words + out_words) + 1
-    buckets = 8 * (len(key.rows) + component.num_outputs)
-    return amplitudes + scratch + buckets + 128
+    scratch = 8 * (_SHOT_ROWS + 4 + lane_words + key_words + coin_words + out_words)
+    buckets = 8 * (len(key.rows) + component.num_outputs + 4)
+    return amplitudes + scratch + 1 + buckets + 128
 
 
 @intrinsic
@@ -841,6 +856,17 @@ def _row_parity(symbols, row, mask):
     acc = np.uint64(0)
     for w in range(len(mask)):
         acc ^= symbols[row, w] & mask[w]
+    return _parity(acc)
+
+
+# NOTE: the lane loops index rows of 2-D arrays: a slice ``rows[o]`` per lane and
+# output made them several times slower.
+@jit
+def _row_parity_at(symbols, row, rows, o):
+    """Return the parity of ``symbols[row] & rows[o]``."""
+    acc = np.uint64(0)
+    for w in range(rows.shape[1]):
+        acc ^= symbols[row, w] & rows[o, w]
     return _parity(acc)
 
 
@@ -1155,6 +1181,91 @@ def _renumber(live, n, code, code_row, alive, size):
 
 
 @jit
+def _buckets(
+    words, live, n, scan_word, scan_const, select, scan_col, num_buckets, touched
+):
+    """Return the buckets of the bits ``select`` of the scan words, for the live shots.
+
+    Returns ``(start, shots)``: bucket ``b`` lists ``shots[start[b]:start[b+1]]``,
+    the live shots whose bit (XOR ``scan_const``) is 1, in order.
+    """
+    # NOTE: the second pass visits only the shots with a bit, which the first
+    # lists in ``touched``.
+    start = np.zeros(num_buckets + 1, dtype=np.int64)
+    m = 0
+    for i in range(n):
+        s = live[i]
+        touched[m] = s
+        any_bit = np.uint64(0)
+        for k in range(len(scan_word)):
+            v = (words[s, scan_word[k]] ^ scan_const[k]) & select[k]
+            any_bit |= v
+            while v:
+                start[scan_col[k, np.int64(_trailing_zeros(v))] + 1] += 1
+                v &= v - np.uint64(1)
+        m += any_bit != 0
+    for b in range(num_buckets):
+        start[b + 1] += start[b]
+    fill = start[:num_buckets].copy()
+    shots = np.empty(start[num_buckets], dtype=np.int64)
+    for t in range(m):
+        s = touched[t]
+        for k in range(len(scan_word)):
+            v = (words[s, scan_word[k]] ^ scan_const[k]) & select[k]
+            while v:
+                b = scan_col[k, np.int64(_trailing_zeros(v))]
+                shots[fill[b]] = s
+                fill[b] += 1
+                v &= v - np.uint64(1)
+    return start, shots
+
+
+@jit
+def _group_keys(
+    words, live, n, key_start, key_words, symbols, offset, code, count, most
+):
+    """Give each key of the live shots a lane; return the lanes, -1 if over ``most``.
+
+    The shots of a key get its lane as their ``code``, the lane its key in its
+    ``symbols`` words from ``offset`` and its shots' number in ``count``. Keys are
+    found in an open-addressing hash table.
+    """
+    size = 16
+    while size < 2 * min(n, most + 1):
+        size <<= 1
+    table = np.full(size, -1, dtype=np.int64)
+    lanes = 0
+    for i in range(n):
+        s = live[i]
+        value = np.uint64(0x9E3779B97F4A7C15)
+        for w in range(key_words):
+            value = (value ^ words[s, key_start + w]) * np.uint64(0xBF58476D1CE4E5B9)
+            value ^= value >> np.uint64(31)
+        slot = value & np.uint64(size - 1)
+        while True:
+            lane = table[slot]
+            if lane < 0:
+                if lanes == most:
+                    return -1
+                lane = lanes
+                lanes += 1
+                table[slot] = lane
+                for w in range(key_words):
+                    symbols[lane, offset + w] = words[s, key_start + w]
+                count[lane] = 0
+                break
+            same = True
+            for w in range(key_words):
+                same &= symbols[lane, offset + w] == words[s, key_start + w]
+            if same:
+                break
+            slot = (slot + np.uint64(1)) & np.uint64(size - 1)
+        code[s] = lane
+        count[lane] += 1
+    return lanes
+
+
+@jit
 def _room(amps, needed, size, most):
     """Return ``amps`` with rows for ``needed`` lanes, keeping the first ``size``.
 
@@ -1179,6 +1290,7 @@ def run_lanes(
     wide,
     flags,
     poison,
+    bucket_cost,
     parallel_work,
     threads,
 ):
@@ -1191,13 +1303,17 @@ def run_lanes(
     so later components skip it, and its outputs are left unfinished. Without
     ``share`` each shot runs on a lane of its own. ``ints``, ``codes``, ``wide``
     and ``flags`` are the arrays of a ``LaneScratch`` for at least the chunk's
-    shots and ``scratch_width(program)`` words. The amplitude loops run in up to
-    ``4 * threads`` parallel chunks once their work reaches ``parallel_work``.
+    shots and ``scratch_width(program)`` words. ``bucket_cost`` (``_BUCKET_COST``)
+    weighs the key's buckets against grouping the shots by key: 0 never groups,
+    and a negative cost (for tests) always does.
+    The amplitude loops run in up to ``4 * threads`` parallel chunks once their
+    work reaches ``parallel_work``.
 
     Returns:
         ``(deviation, groups, peak, size, dead)``: the largest normalization
-        deviation, the first lanes (one, or one per live shot without sharing),
-        the most lanes at once, the live lanes at the end and the pruned shots.
+        deviation, the first lanes (one, one per key when grouped by key, or one
+        per live shot without sharing), the most lanes at once, the live lanes
+        at the end and the pruned shots.
 
     """
     # NOTE: every field of the program is read here, in the entry block: the
@@ -1255,7 +1371,8 @@ def run_lanes(
     num_out = len(out_words)
     # NOTE: the scratch comes as separate arrays, and its rows are taken one by
     # one: numba's parallel compilation can lose writes to arrays unpacked from
-    # a tuple.
+    # a tuple. The words of ``wide`` are cut into contiguous arrays: a column
+    # slice of it is strided, which made every lane and shot loop slower.
     live = ints[_LIVE]
     code = ints[_CODE]
     touched = ints[_TOUCHED]
@@ -1266,9 +1383,14 @@ def run_lanes(
     flip = ints[_FLIP]
     code_row = codes[0]
     pairs = codes[1]
-    coins = wide[:, :coin_words]
-    symbols = wide[:, coin_words : coin_words + lane_words]
-    lane_out = wide[:, coin_words + lane_words : coin_words + lane_words + num_out]
+    flat = wide.reshape(wide.size)
+    coins = flat[: shots * coin_words].reshape((shots, coin_words))
+    # NOTE: a lane's bits, then its key when lanes are grouped by key.
+    row_words = lane_words + key_words
+    start = shots * coin_words
+    symbols = flat[start : start + shots * row_words].reshape((shots, row_words))
+    start += shots * row_words
+    lane_out = flat[start : start + shots * num_out].reshape((shots, num_out))
 
     # NOTE: branchless, since most shots of a postselected circuit may be dead.
     n = 0
@@ -1303,34 +1425,60 @@ def run_lanes(
     for k in range(len(scan_word)):
         if scan_word[k] < len(constant):
             scan_const[k] = constant[scan_word[k]] & scan_mask[k]
-    # NOTE: the second pass visits only the shots with a bit, which the first
-    # lists in ``touched``.
-    bucket_start = np.zeros(num_buckets + 1, dtype=np.int64)
-    m = 0
-    for i in range(n):
-        s = live[i]
-        touched[m] = s
-        any_bit = np.uint64(0)
-        for k in range(len(scan_word)):
-            v = (words[s, scan_word[k]] ^ scan_const[k]) & scan_mask[k]
-            any_bit |= v
-            while v:
-                bucket_start[scan_col[k, np.int64(_trailing_zeros(v))] + 1] += 1
-                v &= v - np.uint64(1)
-        m += any_bit != 0
-    for b in range(num_buckets):
-        bucket_start[b + 1] += bucket_start[b]
-    fill = bucket_start[:num_buckets].copy()
-    bucket = np.empty(bucket_start[num_buckets], dtype=np.int64)
-    for t in range(m):
-        s = touched[t]
-        for k in range(len(scan_word)):
-            v = (words[s, scan_word[k]] ^ scan_const[k]) & scan_mask[k]
-            while v:
-                b = scan_col[k, np.int64(_trailing_zeros(v))]
-                bucket[fill[b]] = s
-                fill[b] += 1
-                v &= v - np.uint64(1)
+    # NOTE: the key bits' buckets come before the outputs'.
+    num_key = num_buckets - len(tested)
+    key_select = np.zeros(len(scan_word), dtype=np.uint64)
+    for k in range(len(scan_word)):
+        for b in range(64):
+            if scan_col[k, b] >= 0 and scan_col[k, b] < num_key:
+                key_select[k] |= np.uint64(1) << np.uint64(b)
+    # NOTE: when the key's buckets would cost more than a lane for every key
+    # from the start, the shots group by key, and a lane reads each sparse
+    # coordinate off its key. A sample of the shots estimates the buckets'
+    # entries and visits; the grouping stops once it has more lanes than they
+    # would cost. Either way the lanes are exact, so the samples stay the same.
+    key_lanes = -1
+    if share and len(coord_col):
+        sparse_reads = np.zeros(num_buckets, dtype=np.int64)
+        for cc in range(len(coord_col)):
+            sparse_reads[coord_col[cc]] += 1
+        cost = 0
+        sampled = 0
+        for i in range(0, n, _SAMPLE_STRIDE):
+            s = live[i]
+            sampled += 1
+            for k in range(len(scan_word)):
+                v = words[s, scan_word[k]] & key_select[k]
+                while v:
+                    cost += 1 + sparse_reads[scan_col[k, np.int64(_trailing_zeros(v))]]
+                    v &= v - np.uint64(1)
+        # NOTE: in amplitude updates, against the work of a lane over the tape.
+        saved = bucket_cost * (cost * n // sampled - n)
+        most = n if bucket_cost < 0 else saved // max(reach[num_actions], 1)
+        if most > 1:
+            key_lanes = _group_keys(
+                words,
+                live,
+                n,
+                key_start,
+                key_words,
+                symbols,
+                lane_words,
+                code,
+                count,
+                min(most, n),
+            )
+    bucket_start, bucket = _buckets(
+        words,
+        live,
+        n,
+        scan_word,
+        scan_const,
+        scan_mask & ~key_select if key_lanes >= 0 else scan_mask,
+        scan_col,
+        num_buckets,
+        touched,
+    )
 
     # NOTE: each live shot holds a code, and ``code_row`` maps codes to lanes:
     # a split rewrites the map in a step per lane, and a pruning in a step per
@@ -1339,16 +1487,18 @@ def run_lanes(
     # renumbered. Without sharing every shot starts on a lane of its own, which
     # then never splits, with the same draws: the samples do not depend on
     # sharing.
-    lanes = 1 if share else n
+    lanes = key_lanes if key_lanes >= 0 else 1 if share else n
     amps = np.zeros((max(lanes, min(n, 16)), 1 << width), dtype=np.complex128)
     for r in range(lanes):
         amps[r, 0] = 1
         for w in range(lane_words):
             symbols[r, w] = 0
-        count[r] = n if share else 1
+        if key_lanes < 0:
+            count[r] = n if share else 1
         code_row[r] = r
-    for i in range(n):
-        code[live[i]] = 0 if share else i
+    if key_lanes < 0:
+        for i in range(n):
+            code[live[i]] = 0 if share else i
     size, peak, num_codes = lanes, lanes, lanes
     dead = 0
     region = 0
@@ -1427,6 +1577,15 @@ def run_lanes(
                     peak = max(peak, size)
                     continue
                 word, bit = j >> 6, np.uint64(1) << np.uint64(j & 63)
+                if key_lanes >= 0:
+                    # NOTE: lanes grouped by key know the coordinate.
+                    for r in range(size):
+                        acc = np.uint64(0)
+                        for w in range(key_words):
+                            acc ^= symbols[r, lane_words + w] & coord_key[j, w]
+                        if _parity(acc):
+                            symbols[r, word] |= bit
+                    continue
                 # NOTE: the shots whose coordinate is 1, from the buckets of its
                 # key bits; a shot in several counts their parity.
                 first, last = coord_col_start[j], coord_col_start[j + 1]
@@ -1572,6 +1731,13 @@ def run_lanes(
                         any_random = True
                 old = size
                 if any_random:
+                    # NOTE: when the shots of random and of certain lanes mix, a
+                    # branch on it mispredicts: every shot draws then.
+                    random_shots = 0
+                    for r in range(size):
+                        if certain[r] < 0:
+                            random_shots += count[r]
+                    mixed = 8 * random_shots > n and 8 * random_shots < 7 * n
                     for c in range(2 * size):
                         pairs[c] = 0
                     k = 0
@@ -1586,7 +1752,12 @@ def run_lanes(
                         live[k] = s
                         k += 1
                         outcome = certain[r]
-                        if outcome < 0:
+                        if mixed:
+                            drawn = np.int64(
+                                _draw(seed, first_shot + s, slots, a) < threshold[r]
+                            )
+                            outcome = drawn if outcome < 0 else outcome
+                        elif outcome < 0:
                             outcome = np.int64(
                                 _draw(seed, first_shot + s, slots, a) < threshold[r]
                             )
@@ -1656,7 +1827,7 @@ def run_lanes(
                 lane_out[r, w] = 0
             for t in range(first, last):
                 o = tested[t]
-                if _row_parity(symbols, r, branch_row[o]):
+                if _row_parity_at(symbols, r, branch_row, o):
                     lane_out[r, output_word[o]] |= np.uint64(1) << np.uint64(
                         output_bit[o]
                     )
@@ -1783,11 +1954,11 @@ def run_lanes(
         for w in range(num_out):
             lane_out[r, w] = 0
         for o in range(num_outputs):
-            if _row_parity(symbols, r, branch_row[o]):
+            if _row_parity_at(symbols, r, branch_row, o):
                 lane_out[r, output_word[o]] ^= np.uint64(1) << np.uint64(output_bit[o])
     # NOTE: inline rather than calls: this loop runs once per live shot. A
-    # shot's flips gather in ``shot_flips`` first, and only the words they
-    # change are written: a row may span many cache lines.
+    # shot's flips gather in ``shot_flips`` first; every output word is written,
+    # since a branch on whether it changes mispredicts.
     for i in range(n):
         s = live[i]
         c = code[s]
@@ -1805,8 +1976,7 @@ def run_lanes(
             for q in range(coin_span[e]):
                 shot_flips[lo + q] ^= coin_table[base + q]
         for w in range(num_out):
-            if shot_flips[w]:
-                words[s, out_words[w]] ^= shot_flips[w]
+            words[s, out_words[w]] ^= shot_flips[w]
     return deviation, lanes, peak, size, dead
 
 

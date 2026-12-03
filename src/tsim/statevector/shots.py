@@ -446,8 +446,8 @@ class ShotSampler:
             sets = np.flatnonzero(f >= 0)
             self._direct_tables = channels.word_tables(f[sets], sets, bits=1)
         # NOTE: lane counts of the latest chunks, for tests and diagnostics: the
-        # first lanes of a chunk's component (one, or one per live shot without
-        # sharing), the most lanes at once, the lanes at the end and the shots
+        # first lanes of a chunk's component (one, one per key when grouped by
+        # key, or one per live shot without sharing), the most lanes at once, the lanes at the end and the shots
         # pruned.
         self.sharing_stats: deque[dict] = deque(maxlen=10_000)
         peak = self.bytes_per_shot()
@@ -781,6 +781,7 @@ class ShotSampler:
                     constant,
                     *scratch,
                     shared._POISON,
+                    shared._BUCKET_COST,
                     PARALLEL_WORK,
                     threads,
                 )
