@@ -531,6 +531,8 @@ def test_looping_and_unrolled_tapes_run_as_the_cpu_executor(
     words |= rng.integers(0, 2, words.shape, dtype=np.uint64)
     expected = words.copy()
     alive = np.ones(shots, np.bool_)
+    # NOTE: the CPU executor draws as the tapes do, so it gives their samples.
+    (sharing,) = plan.sharing
     shared.run_lanes(
         shots << program.width,
         expected,
@@ -538,8 +540,11 @@ def test_looping_and_unrolled_tapes_run_as_the_cpu_executor(
         0,
         np.uint64(seed),
         True,
-        program,
+        sharing,
+        np.zeros(layout.output_words, dtype=np.uint64),
+        *shared.lane_scratch(shots, shared.scratch_width(sharing)),
         False,
+        shared._BUCKET_COST,
         1 << 60,
         1,
     )
