@@ -545,6 +545,7 @@ def test_looping_and_unrolled_tapes_run_as_the_cpu_executor(
         *shared.lane_scratch(shots, shared.scratch_width(sharing)),
         np.empty((0, 1), dtype=np.complex128),
         False,
+        shared._BUCKET_COST,
         1 << 60,
         1,
     )

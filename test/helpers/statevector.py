@@ -576,6 +576,7 @@ def sample_lanes(
     work=None,
     parallel_work=PARALLEL_WORK,
     scratch_seed=None,
+    bucket_cost=None,
 ):
     """Sample one statevector component's outputs from given f-params.
 
@@ -586,7 +587,8 @@ def sample_lanes(
     ``(samples, deviation, stats)``; ``stats["alive"]`` tells which shots no
     pruning discarded, whose samples are the only finished ones. ``work`` (by
     default the shots times the amplitudes) picks the kernel's serial or
-    parallel compilation, and ``parallel_work`` its parallel amplitude loops.
+    parallel compilation, and ``parallel_work`` its parallel amplitude loops;
+    ``bucket_cost`` (by default ``shared._BUCKET_COST``) when shots group by key.
     """
     key, program = component_program(compiled, postselected)
     tape = compiled.tape
@@ -626,6 +628,7 @@ def sample_lanes(
         # NOTE: reused amplitudes hold garbage too.
         np.full((len(words), 1 << compiled.width), np.nan, dtype=np.complex128),
         shared._POISON,
+        shared._BUCKET_COST if bucket_cost is None else bucket_cost,
         parallel_work,
         numba.get_num_threads(),
     )
