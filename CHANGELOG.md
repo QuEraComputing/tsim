@@ -52,7 +52,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   change no amplitude stay per-shot coin flips, and postselected detectors
   discard shots one by one. Circuits whose noise reaches many rotations gain
   the most: on one core, the detector sampler of fold-transversal T-state
-  cultivation at d=5 with every detector postselected returns 13.8M bit-packed
+  cultivation at d=5 with every detector postselected returns 14.0M bit-packed
   shots per second instead of 4.8M (2.9 times faster). Seeded samples are
   unchanged.
 - **Faster multi-threaded sampling with `strategy="active_statevector"`.** On the
