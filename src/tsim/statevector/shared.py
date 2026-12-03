@@ -769,9 +769,9 @@ class LaneScratch(NamedTuple):
         ints: Rows of int64, an entry per shot or lane, ``(8, shots)``.
         codes: The map from codes to lanes, then outcome counts, two entries per
             lane, ``(2, 2 * shots)``.
-        wide: Each shot's coins, then each lane's bits and key, then its output
-            words, ``(shots, width)``; ``run_lanes`` reads them as contiguous
-            arrays of the chunk's shots.
+        wide: Each shot's coins and key, then each lane's bits and key, then
+            its output words, ``(shots, width)``; ``run_lanes`` reads them as
+            contiguous arrays of the chunk's shots.
         flags: A byte per shot, ``(shots,)``.
 
     """
@@ -787,7 +787,7 @@ def scratch_width(program: SharingProgram) -> int:
     return (
         program.coin_words
         + program.lane_words
-        + program.key_words
+        + 2 * program.key_words
         + len(program.out_words)
     )
 
@@ -821,7 +821,8 @@ def lane_bytes(component: StatevectorComponent, key: KeyBasis) -> int:
     out_words = len(
         np.unique(np.asarray(component.output_indices, dtype=np.int64) >> 6)
     )
-    scratch = 8 * (_SHOT_ROWS + 4 + lane_words + key_words + coin_words + out_words)
+    words = lane_words + 2 * key_words + coin_words + out_words
+    scratch = 8 * (_SHOT_ROWS + 4 + words)
     buckets = 8 * (len(key.rows) + component.num_outputs + 4)
     return amplitudes + scratch + 1 + buckets + 128
 
@@ -1384,10 +1385,13 @@ def run_lanes(
     code_row = codes[0]
     pairs = codes[1]
     flat = wide.reshape(wide.size)
-    coins = flat[: shots * coin_words].reshape((shots, coin_words))
+    # NOTE: a shot's coins, then a copy of its key for the dense coordinates
+    # that read one: a pass over the shots then reads one short row each.
+    shot_words = coin_words + key_words
+    coins = flat[: shots * shot_words].reshape((shots, shot_words))
     # NOTE: a lane's bits, then its key when lanes are grouped by key.
     row_words = lane_words + key_words
-    start = shots * coin_words
+    start = shots * shot_words
     symbols = flat[start : start + shots * row_words].reshape((shots, row_words))
     start += shots * row_words
     lane_out = flat[start : start + shots * num_out].reshape((shots, num_out))
@@ -1407,9 +1411,15 @@ def run_lanes(
     # NOTE: every coin of every live shot, drawn once; a word of lone coins
     # without branches, so that its draws overlap.
     num_lone = len(lone_slot)
+    dense_key = False
+    for j in range(len(dense)):
+        dense_key |= dense[j] and has_key[j]
     if packed_words or num_lone:
         for i in range(n):
             s = live[i]
+            if dense_key:
+                for w in range(key_words):
+                    coins[s, coin_words + w] = words[s, key_start + w]
             for w in range(packed_words):
                 coins[s, w] = _draw(seed, first_shot + s, slots, num_actions + w)
             for w in range(coin_words - packed_words):
@@ -1559,7 +1569,9 @@ def run_lanes(
                                 acc ^= coins[s, w] & coord_coin[j + d, w]
                             if has_key[j + d]:
                                 for w in range(key_words):
-                                    acc ^= words[s, key_start + w] & coord_key[j + d, w]
+                                    acc ^= (
+                                        coins[s, coin_words + w] & coord_key[j + d, w]
+                                    )
                             pattern |= _parity(acc) << d
                         c = (r << depth) | pattern
                         code[s] = c
