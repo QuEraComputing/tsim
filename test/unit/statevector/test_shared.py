@@ -613,6 +613,17 @@ def test_the_common_prefix_runs_the_leading_shared_rotations(name):
         assert max(starts) >= 20
 
 
+def test_lanes_start_in_held_amplitudes_that_fit():
+    lanes_in, grown = vars(shared._lanes_in)["py_func"], vars(shared._grown)["py_func"]
+    held = np.full((4, 8), np.nan, dtype=np.complex128)
+    assert lanes_in(held, 4, 3) is held
+    for rows, width in ((5, 3), (2, 2)):
+        assert lanes_in(held, rows, width).shape == (rows, 1 << width)
+    more = grown(np.arange(6, dtype=np.complex128).reshape(2, 3), 5, 1)
+    assert more.shape == (5, 3)
+    np.testing.assert_array_equal(more[0], [0, 1, 2])
+
+
 def _python_kernels(monkeypatch):
     """Run ``run_lanes`` and the kernels it calls as Python, which coverage sees."""
     python = vars(shared.run_lanes)["py_func"]

@@ -1,6 +1,9 @@
 import sys
+import threading
 from test.helpers.statevector import CIRCUITS, shot_sampler
 
+import numba
+import numba.core.config
 import numpy as np
 import pytest
 
@@ -131,7 +134,8 @@ def test_a_reference_sample_leaves_the_samples_of_a_seed_alone():
         # NOTE: otherwise a chunk per thread, as small as the memory needs.
         (50 * 2**20, 2 * 2**30, 64, (4, 10)),
         (3 * 2**20, 4 * 2**30, 262_144, (136, 10)),
-        (1000, 2**40, 262_144, (26_215, 10)),
+        # NOTE: chunks of a noise block or more hold whole blocks.
+        (1000, 2**40, 262_144, (7 * _BLOCK_SHOTS, 10)),
         (1000, 2**40, 1000, (256, 4)),
     ],
 )
@@ -214,6 +218,18 @@ def test_a_wide_components_small_call_fills_every_thread():
     assert narrow._schedule(shots, None, 10) == (256, 2)
 
 
+def test_chunks_of_a_noise_block_or_more_hold_whole_blocks():
+    sampler = shot_sampler(Circuit(TWO_T_COMPONENTS).compile_detector_sampler(seed=1))
+    shots = 10 * _BLOCK_SHOTS
+    # NOTE: rounded up into as many chunks, or down to fit a batch.
+    assert sampler._schedule(shots, None, 3) == (4 * _BLOCK_SHOTS, 3)
+    assert sampler._schedule(shots, 5000, 2) == (_BLOCK_SHOTS, 2)
+    assert sampler._schedule(shots, 4000, 2) == (4000, 2)
+    # NOTE: not rounded up into fewer chunks than threads, which would idle some.
+    assert sampler._schedule(33_000, None, 8) == (4125, 8)
+    assert sampler._schedule(100_000, None, 24) == (4167, 24)
+
+
 @pytest.mark.parametrize("mask", [False, True])
 def test_an_empty_call_leaves_the_next_samples_alone(mask):
     def sampler():
@@ -272,15 +288,90 @@ def test_copy_kept_copies_the_kept_rows_in_order(width, acceptance):
         np.testing.assert_array_equal(out, expected)
 
 
-def test_join_moves_each_runs_front_rows_together():
+@pytest.mark.parametrize("python", [False, True])
+def test_copy_rows_copies_the_leading_words_of_a_run(python):
     rng = np.random.default_rng(3)
-    size, width = 50, 4
-    words = rng.integers(0, 2**63, size=(170, width), dtype=np.uint64)
-    kept = np.array([0, 50, 7, 13], dtype=np.int64)
-    runs = [words[i * size : i * size + k].copy() for i, k in enumerate(kept)]
-    filled = shots_module._join(words, kept, size, width)
-    assert filled == kept.sum()
-    np.testing.assert_array_equal(words[:filled], np.vstack(runs))
+    words = rng.integers(0, 2**63, size=(170, 4), dtype=np.uint64)
+    out = np.full((20, 3), 7, dtype=np.uint64)
+    copy = (
+        vars(shots_module._copy_rows)["py_func"] if python else shots_module._copy_rows
+    )
+    copy(words, 50, 13, out, 5)
+    np.testing.assert_array_equal(out[5:18], words[50:63, :3])
+    assert (out[:5] == 7).all() and (out[18:] == 7).all()
+
+
+def test_a_threads_lane_amplitudes_are_kept_and_grow_up_to_the_cap(monkeypatch):
+    monkeypatch.setattr(shots_module, "_LANE_SCRATCH", threading.local())
+    first = shots_module._lane_amps(16, 4)
+    assert first.shape == (16, 16)
+    # NOTE: one buffer, as rows of any width.
+    again = shots_module._lane_amps(4, 6)
+    assert again.shape == (4, 64) and np.shares_memory(first, again)
+    grown = shots_module._lane_amps(100, 4)
+    assert grown.shape == (100, 16) and not np.shares_memory(first, grown)
+    monkeypatch.setattr(shots_module, "MAX_SCRATCH_BYTES", 16 * 100 * 16)
+    assert shots_module._lane_amps(101, 4).shape == (0, 16)
+    assert np.shares_memory(shots_module._lane_amps(3, 4), grown)
+
+
+@pytest.mark.parametrize("postselect", [False, True])
+def test_seeded_samples_depend_on_neither_threads_nor_batch_size(postselect):
+    """Chunks of whole noise blocks, or not, on one thread or more draw alike."""
+    shots = 3 * _BLOCK_SHOTS + 5
+    config = numba.core.config
+    most = config.NUMBA_NUM_THREADS  # pyright: ignore[reportAttributeAccessIssue]
+    before = numba.get_num_threads()
+
+    def sample(threads, batch_size):
+        sampler = Circuit(KEYED_COMPONENTS).compile_detector_sampler(seed=4)
+        mask = np.array([True, False]) if postselect else None
+        numba.set_num_threads(threads)
+        try:
+            return [
+                sampler.sample(
+                    n, batch_size=batch_size, postselection_mask=mask, bit_packed=packed
+                )
+                for n, packed in ((shots, True), (1000, False), (shots, False))
+            ]
+        finally:
+            numba.set_num_threads(before)
+
+    expected = sample(1, None)
+    if postselect:
+        assert 0 < len(expected[0]) < shots
+    for threads in sorted({1, min(3, most)}):
+        for batch_size in (None, 100, 5000):
+            for got, want in zip(sample(threads, batch_size), expected, strict=True):
+                np.testing.assert_array_equal(got, want)
+
+
+@pytest.mark.parametrize("postselect", [False, True])
+def test_calls_match_whatever_the_reused_words_held(monkeypatch, postselect):
+    mask = np.array([True, False]) if postselect else None
+    calls = [5000, 1, 9000, 4096, 0, 12345, 3]
+
+    def run():
+        sampler = Circuit(KEYED_COMPONENTS).compile_detector_sampler(seed=5)
+        return [
+            sampler.sample(n, postselection_mask=mask, bit_packed=packed)
+            for n in calls
+            for packed in (False, True)
+        ]
+
+    reused = run()
+    monkeypatch.setattr(shots_module, "MAX_SCRATCH_BYTES", 0)
+    for a, b in zip(reused, run(), strict=True):
+        np.testing.assert_array_equal(a, b)
+
+
+def test_a_postselected_call_keeps_its_words_not_its_survivors():
+    sampler = Circuit(TWO_T_COMPONENTS).compile_detector_sampler(seed=1)
+    shots = shot_sampler(sampler)
+    assert shots.layout.num_words == shots.layout.output_words
+    kept = sampler.sample(1000, postselection_mask=np.array([True]))
+    assert 0 < len(kept) < 1000
+    assert shots._scratch is not None and len(shots._scratch) == 1000
 
 
 def test_compact_keeps_the_alive_rows_in_order():

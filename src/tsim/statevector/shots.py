@@ -9,9 +9,10 @@ their original order, so the first ``num_outputs`` bits of a shot's words become
 its sample once the constants are XOR-ed in and the components have added their
 branch parts (``shared``).
 
-``ShotSampler`` samples a call's noise, then runs its components on a chunk of
-shots per thread. The noise blocks and every per-shot draw are seeded by the call
-and the shot's index, so the samples depend on neither the chunks nor the threads.
+``ShotSampler`` runs a call's components on a chunk of shots per thread; a chunk of
+whole noise blocks samples its own noise first, while it is in cache. The noise
+blocks and every per-shot draw are seeded by the call and the shot's index, so the
+samples depend on neither the chunks nor the threads.
 """
 
 from __future__ import annotations
@@ -45,8 +46,8 @@ from tsim.utils.kernels import PARALLEL_WORK, jit, kernel, run_tasks
 # 2^8 its fixed costs dominate.
 MAX_CHUNK_SHOTS = 2**16
 MIN_CHUNK_SHOTS = 2**8
-# NOTE: the most scratch memory a sampler, or a thread for ``run_lanes``, keeps
-# between calls.
+# NOTE: the most scratch memory a sampler (its shot words), or a thread for
+# ``run_lanes`` (its scratch, and its amplitudes), keeps between calls.
 MAX_SCRATCH_BYTES = 2**24
 _LANE_SCRATCH = threading.local()
 
@@ -310,33 +311,14 @@ def _copy_kept(words, keep, size, kept, starts, out):
 
 
 @jit
-def _join(words, kept, size, width):
-    """Move the ``kept[i]`` rows at the front of each run of ``size`` rows together.
+def _copy_rows(words, first, count, out, target):
+    """Copy ``count`` rows of ``words`` from row ``first`` to ``out`` from row ``target``.
 
-    Only the first ``width`` words move. Returns the number of rows kept.
+    Only the first ``out.shape[1]`` words of a row.
     """
-    filled = 0
-    for i in range(kept.shape[0]):
-        source = i * size
-        if source != filled:
-            for r in range(kept[i]):
-                for w in range(width):
-                    words[filled + r, w] = words[source + r, w]
-        filled += kept[i]
-    return filled
-
-
-def _shrink(words: np.ndarray, rows: int) -> np.ndarray:
-    """Return the first ``rows`` rows of ``words``, an array no view shares.
-
-    The memory past them is given back without a copy, so that a view of the
-    survivors does not keep a whole call's rows alive.
-
-    Warning: the resize skips numpy's reference check, so ``words`` must have no
-    other view left, or that view would read freed memory.
-    """
-    words.resize((rows, words.shape[1]), refcheck=False)
-    return words
+    for r in range(count):
+        for w in range(out.shape[1]):
+            out[target + r, w] = words[first + r, w]
 
 
 def _lane_scratch(shots: int, width: int) -> LaneScratch:
@@ -354,6 +336,22 @@ def _lane_scratch(shots: int, width: int) -> LaneScratch:
     if sum(array.nbytes for array in scratch) <= MAX_SCRATCH_BYTES:
         _LANE_SCRATCH.scratch = scratch
     return scratch
+
+
+def _lane_amps(rows: int, width: int) -> np.ndarray:
+    """Return this thread's amplitudes for ``run_lanes``: ``rows`` or more of ``width``.
+
+    A thread keeps one buffer between calls, up to ``MAX_SCRATCH_BYTES``, viewed
+    as rows of ``2^width`` amplitudes, so that a chunk's lanes do not page in new
+    memory. Without room, no rows: ``run_lanes`` allocates.
+    """
+    held = getattr(_LANE_SCRATCH, "amps", None)
+    if held is None or len(held) < rows << width:
+        size = max(rows << width, 0 if held is None else len(held))
+        if 16 * size > MAX_SCRATCH_BYTES:
+            return np.empty((0, 1 << width), dtype=np.complex128)
+        held = _LANE_SCRATCH.amps = np.empty(size, dtype=np.complex128)
+    return held[: len(held) >> width << width].reshape(-1, 1 << width)
 
 
 def bool_outputs(words: np.ndarray, columns: np.ndarray) -> np.ndarray:
@@ -437,8 +435,8 @@ class ShotSampler:
         self._plans: dict[bytes, ShotPlan] = {}
         self._widest = max((c.width for c in self._layout.components), default=0)
         self._direct_tables: WordTables | None = None
-        # NOTE: noise words of a program without components, reused by the calls
-        # that screen them, since only their survivors are returned.
+        # NOTE: the shot words of an earlier call, which later calls reuse once
+        # no output views them: fresh memory costs a page fault per 4 kB.
         self._scratch: np.ndarray | None = None
         self._scratch_lock = threading.Lock()
         if not self._layout.components:
@@ -527,10 +525,13 @@ class ShotSampler:
         seeds = self._next_seeds(self._seeds)
 
         def read(words: np.ndarray) -> list[np.ndarray]:
-            return [
+            arrays = [
                 read_outputs(words, c, num_outputs, bit_packed=bit_packed)
                 for c in columns
             ]
+            if not any(np.may_share_memory(a, words) for a in arrays):
+                self._give_words(words)
+            return arrays
 
         if shots <= part:
             words, deviation = self._sample_part(
@@ -592,18 +593,30 @@ class ShotSampler:
         blocks = noise_seeds[start // _BLOCK_SHOTS : -(-stop // _BLOCK_SHOTS)]
         if shots and not self._layout.components and plan.rejected:
             return self._sample_screened(shots, blocks, plan, constant), 0.0
-        words = np.empty((shots, self._layout.num_words), dtype=np.uint64)
+        words = self._take_words(shots)
         if shots == 0:
-            return words, 0.0
-        self._channels.sample_words(words, self._layout.noise, blocks)
-        if not self._layout.components and not (constant.any() or plan.screen.any()):
-            # NOTE: direct outputs without constants are their noise bits.
             return words, 0.0
         threads = numba.get_num_threads()
         chunk, workers = self._schedule(shots, batch_size, threads)
+        # NOTE: a chunk of whole noise blocks samples them right before it runs.
+        fold = chunk % _BLOCK_SHOTS == 0 or chunk >= shots
+        if not fold:
+            self._channels.sample_words(words, self._layout.noise, blocks)
+        if not self._layout.components and not (constant.any() or plan.screen.any()):
+            # NOTE: direct outputs without constants are their noise bits.
+            if fold:
+                self._channels.sample_words(words, self._layout.noise, blocks)
+            return words, 0.0
 
         def run(offset: int) -> tuple[list[tuple], int]:
             rows = words[offset : offset + chunk]
+            if fold:
+                first = offset // _BLOCK_SHOTS
+                self._channels.sample_words(
+                    rows,
+                    self._layout.noise,
+                    blocks[first : first + -(-len(rows) // _BLOCK_SHOTS)],
+                )
             alive = np.empty(len(rows), dtype=np.bool_)
             stats = self._run_chunk(
                 rows, alive, plan, constant, start + offset, seeds, threads
@@ -618,12 +631,41 @@ class ShotSampler:
         if not plan.rejected:
             return words, deviation
         kept = np.array([k for _, k in results], dtype=np.int64)
-        filled = _join(words, kept, chunk, width)
-        # NOTE: the output words alone, so that bit-packed outputs can be views.
-        if width == words.shape[1]:
-            return _shrink(words, filled), deviation
-        # NOTE: a copy even of one row, which a view would not release.
-        return words[:filled, :width].copy(), deviation
+        starts = np.zeros(len(kept), dtype=np.int64)
+        np.cumsum(kept[:-1], out=starts[1:])
+        # NOTE: the survivors' output words alone, so that bit-packed outputs can
+        # be views, and the words stay for the next call. Each chunk's survivors
+        # copy on a thread of their own.
+        out = np.empty((int(kept.sum()), width), dtype=np.uint64)
+
+        def gather(i: int) -> None:
+            _copy_rows(words, i * chunk, int(kept[i]), out, int(starts[i]))
+
+        run_tasks(gather, range(len(kept)), workers)
+        self._give_words(words)
+        return out, deviation
+
+    def _take_words(self, shots: int) -> np.ndarray:
+        """Return words for ``shots`` shots: the scratch, if no other call holds it."""
+        with self._scratch_lock:
+            scratch, self._scratch = self._scratch, None
+        if scratch is None or len(scratch) < shots:
+            scratch = np.empty((shots, self._layout.num_words), dtype=np.uint64)
+        return scratch[:shots]
+
+    def _give_words(self, words: np.ndarray) -> None:
+        """Keep shot words that nothing else views for later calls, if they fit.
+
+        Of these and the words kept already, the larger stay.
+        """
+        scratch = words if words.base is None else words.base
+        if (
+            scratch.shape[1:] == (self._layout.num_words,)
+            and scratch.nbytes <= MAX_SCRATCH_BYTES
+        ):
+            with self._scratch_lock:
+                if self._scratch is None or len(self._scratch) < len(scratch):
+                    self._scratch = scratch
 
     def __getstate__(self) -> dict:
         """Pickle without the scratch words and their lock."""
@@ -649,12 +691,7 @@ class ShotSampler:
         """
         width = self._layout.num_words
         assert width == self._layout.output_words
-        # NOTE: a call that finds the scratch taken (another thread's) allocates.
-        with self._scratch_lock:
-            scratch, self._scratch = self._scratch, None
-        if scratch is None or len(scratch) < shots:
-            scratch = np.empty((shots, width), dtype=np.uint64)
-        words = scratch[:shots]
+        words = self._take_words(shots)
         keep, kept = self._channels.sample_screened_words(
             words, self._layout.noise, blocks, constant, plan.screen
         )
@@ -662,9 +699,7 @@ class ShotSampler:
         np.cumsum(kept[:-1], out=starts[1:])
         out = np.empty((int(kept.sum()), width), dtype=np.uint64)
         _copy_kept(len(out) * width, words, keep, _BLOCK_SHOTS, kept, starts, out)
-        if scratch.nbytes <= MAX_SCRATCH_BYTES:
-            with self._scratch_lock:
-                self._scratch = scratch
+        self._give_words(words)
         return out
 
     def direct_bools(
@@ -726,19 +761,31 @@ class ShotSampler:
         ``MAX_CHUNK_SHOTS`` and ``batch_size``. A call that fits in one chunk runs
         alone, on parallel amplitude loops; otherwise as many chunks run at once
         as there are threads, if they fit in half of the free memory, and
-        smaller ones, or fewer, if not.
+        smaller ones, or fewer, if not. Chunks of a noise block or more hold
+        whole blocks, so that each samples its own noise: rounded up if that
+        keeps their number and fits, or down if they run in several rounds
+        anyway.
         """
         fits = max(1, memory_budget() // self.bytes_per_shot())
         # NOTE: the least size outweighs a chunk's fixed cost; a wide component's
         # shots do so sooner, so that its small calls still fill every thread.
         least = max(1, min(MIN_CHUNK_SHOTS, PARALLEL_WORK >> self._widest))
-        chunk = min(max(-(-shots // threads), least), MAX_CHUNK_SHOTS)
-        if batch_size is not None:
-            chunk = min(chunk, batch_size)
+        most = MAX_CHUNK_SHOTS if batch_size is None else batch_size
+        chunk = min(max(-(-shots // threads), least), MAX_CHUNK_SHOTS, most)
         if shots <= min(chunk, fits):
             return chunk, 1
         workers = min(threads, fits)
-        chunk = max(1, min(chunk, fits // workers))
+        most = max(1, min(most, fits // workers))
+        chunk = min(chunk, most)
+        if chunk > _BLOCK_SHOTS and chunk % _BLOCK_SHOTS:
+            count = -(-shots // chunk)
+            aligned = _BLOCK_SHOTS * -(-shots // (_BLOCK_SHOTS * count))
+            # NOTE: fewer chunks than threads would leave threads idle, which
+            # costs more than sampling the noise up front.
+            if aligned <= most and -(-shots // aligned) == count:
+                chunk = aligned
+            elif count > workers:
+                chunk -= chunk % _BLOCK_SHOTS
         return chunk, min(workers, -(-shots // chunk))
 
     def _run_chunk(
@@ -769,23 +816,27 @@ class ShotSampler:
                 break
             if scratch is None:
                 scratch = _lane_scratch(len(rows), plan.scratch_width)
-            stats.append(
-                shared.run_lanes(
-                    len(rows) << component.width,
-                    rows,
-                    alive,
-                    first_shot,
-                    seed,
-                    self._share,
-                    program,
-                    constant,
-                    *scratch,
-                    shared._POISON,
-                    shared._BUCKET_COST,
-                    PARALLEL_WORK,
-                    threads,
-                )
+            amps = _lane_amps(min(len(rows), 16), component.width)
+            stat = shared.run_lanes(
+                len(rows) << component.width,
+                rows,
+                alive,
+                first_shot,
+                seed,
+                self._share,
+                program,
+                constant,
+                *scratch,
+                amps,
+                shared._POISON,
+                shared._BUCKET_COST,
+                PARALLEL_WORK,
+                threads,
             )
+            if stat[2] > len(amps):
+                # NOTE: the lanes outgrew the amplitudes; the next chunk's fit.
+                _lane_amps(stat[2], component.width)
+            stats.append(stat)
         return stats
 
     def _record(self, stats: list[tuple]) -> float:
