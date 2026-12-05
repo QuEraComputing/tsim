@@ -471,8 +471,8 @@ class _CompiledSamplerBase:
             )
         flip = None if referenced is None else self._reference_sample() & referenced
         # NOTE: only the shot words are filtered by a mask; the noise sampler
-        # writes direct outputs straight into boolean rows otherwise.
-        if not (self._program.components or bit_packed or mask is not None):
+        # writes outputs of the noise alone straight into boolean rows otherwise.
+        if not (self._shots.layout.components or bit_packed or mask is not None):
             samples = self._shots.direct_bools(shots, flip, batch_size)
             return [_take_columns(samples, c) for c in columns]
         arrays, deviation = self._shots.sample(
@@ -774,11 +774,18 @@ class _CompiledSamplerBase:
           that runs out of GPU memory samples on the CPU without changing it.
         """
         components = self._program.components
+        simulated = components
+        num_direct = len(self._program.direct_f_indices)
+        if self._shots is not None:
+            # NOTE: a component whose outputs read no measurement outcome is not
+            # simulated: its outputs come from the noise, as direct ones do.
+            simulated = self._shots.layout.components
+            num_direct = int(np.count_nonzero(self._shots.layout.noise_only))
         widths: tuple[int, ...] | None = None
         num_actions: int | None = None
         compiled_bytes = 0
-        statevectors = [c for c in components if isinstance(c, StatevectorComponent)]
-        if len(statevectors) == len(components):
+        statevectors = [c for c in simulated if isinstance(c, StatevectorComponent)]
+        if len(statevectors) == len(simulated):
             widths = tuple(c.width for c in statevectors)
             num_actions = sum(c.num_actions for c in statevectors)
         for component in components:
@@ -793,8 +800,8 @@ class _CompiledSamplerBase:
             peak = self._backend.peak_bytes_per_shot()
         return SamplerStats(
             active_width=None if widths is None else max(widths, default=0),
-            num_direct_outputs=len(self._program.direct_f_indices),
-            num_components=len(components),
+            num_direct_outputs=num_direct,
+            num_components=len(simulated),
             component_widths=widths,
             num_actions=num_actions,
             error_channel_bits=sum(
