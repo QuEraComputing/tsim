@@ -1,13 +1,17 @@
+import numba
 import numpy as np
 import pytest
+from numba.core import config as numba_config
 from numpy.testing import assert_allclose
 
+import tsim.utils.kernels as kernels
 from tsim.noise.channels import (
     _BLOCK_SHOTS,
     Channel,
     ChannelSampler,
     _alias_tables,
     _fire_tables,
+    _sample_block,
     absorb_subset_channels,
     channel_num_bits,
     correlated_error_probs,
@@ -1152,7 +1156,11 @@ class TestFireTables:
 class TestChannelSampler:
     """Tests for ChannelSampler with simplification."""
 
-    @pytest.mark.parametrize("p", [0.0, 1e-14, 1e-15, 1e-16, 1e-18])
+    # NOTE: 1 / log1p(-p) overflows for the smallest p, so its skips need a
+    # finite scale.
+    @pytest.mark.parametrize(
+        "p", [0.0, 1e-14, 1e-15, 1e-16, 1e-18, 1e-300, np.nextafter(0.0, 1.0)]
+    )
     @pytest.mark.parametrize("packed", [False, True])
     def test_small_error_probabilities_are_not_discarded(self, p, packed):
         """A zero first RNG draw fires any positive channel, in either output layout."""
@@ -1368,6 +1376,215 @@ class TestChannelSampler:
         out = np.ones_like(expected)
         sampler.sample_words(out, sampler._tables.flips, seeds)
         assert np.array_equal(out, expected)
+
+
+# NOTE: alias tables of 15, 3, 1, 1, 7 (3 of probability 0), 1 and 1 outcomes;
+# three channels fire with probability 0.3, so their trials are one sequence.
+_STREAM_CHANNELS = [
+    pauli_channel_2_probs(*np.linspace(0.002, 0.04, 15)),
+    np.array([0.7, 0.1, 0.15, 0.05]),
+    error_probs(0.3),
+    error_probs(0.3),
+    heralded_pauli_channel_1_probs(0.01, 0.02, 0.0, 0.03),
+    error_probs(1e-3),
+    error_probs(1.0),
+]
+_STREAM_BITS = np.cumsum([0] + [channel_num_bits(p) for p in _STREAM_CHANNELS])
+_STREAM_FIRE = np.array([1 - probs[0] for probs in _STREAM_CHANNELS])
+# NOTE: numba's most threads, which it sets as a config attribute at import.
+_LIMIT = numba_config.NUMBA_NUM_THREADS  # pyright: ignore[reportAttributeAccessIssue]
+
+
+def _stream_sampler(seed: int) -> ChannelSampler:
+    """Return a sampler of ``_STREAM_CHANNELS`` whose bits are their own f-variables."""
+    num_bits = int(_STREAM_BITS[-1])
+    return ChannelSampler(_STREAM_CHANNELS, np.eye(num_bits, dtype=np.uint8), seed=seed)
+
+
+def _stream_outcomes(rows: np.ndarray) -> np.ndarray:
+    """Return each row's outcome of each of ``_STREAM_CHANNELS``."""
+    weights = np.zeros((rows.shape[-1], len(_STREAM_CHANNELS)), dtype=np.int64)
+    for c in range(len(_STREAM_CHANNELS)):
+        first, last = _STREAM_BITS[c], _STREAM_BITS[c + 1]
+        weights[first:last, c] = 1 << np.arange(last - first)
+    return rows.astype(np.int64) @ weights
+
+
+def _stream_layout(sampler: ChannelSampler) -> tuple[np.ndarray, np.ndarray]:
+    """Return ``(f_index, bit)`` of rows of 33 words whose flips overflow.
+
+    Each f-variable has a word of its own, and f-variable 6 (a channel of
+    p = 0.3) also sets a bit in 20 more words, so that its outcome has more
+    flips than any other.
+    """
+    num_f = sampler.signature_matrix.shape[1]
+    wide = int(_STREAM_BITS[2])
+    f_index = np.concatenate([np.arange(num_f), np.full(20, wide)])
+    bit = np.concatenate([65 * np.arange(num_f), 64 * np.arange(num_f, num_f + 20) + 5])
+    return f_index, bit
+
+
+def _assert_binomial(counts, trials, probs):
+    """Each count is within 5 sigma of its binomial mean, exact where p is 0 or 1."""
+    probs = np.asarray(probs, dtype=np.float64)
+    mean = trials * probs
+    # NOTE: 3 more for the Poisson tails of small means.
+    bound = 5 * np.sqrt(mean * (1 - probs)) + 3 * ((probs > 0) & (probs < 1))
+    assert np.all(np.abs(counts - mean) <= bound), (counts, mean)
+
+
+class TestTrialStreams:
+    """Trial sequences of equal fire probability, and flips padded for the kernels."""
+
+    def test_outcomes_have_their_probabilities_independently(self):
+        """Every outcome has its probability, independently of other channels and rows."""
+        num_rows = 200_000
+        outcomes = _stream_outcomes(_stream_sampler(seed=1).sample(num_rows))
+        for c, probs in enumerate(_STREAM_CHANNELS):
+            counts = np.bincount(outcomes[:, c], minlength=len(probs))
+            _assert_binomial(counts, num_rows, probs)
+        fired = outcomes != 0
+        first, second = np.triu_indices(len(_STREAM_CHANNELS), 1)
+        both = (fired[:, first] & fired[:, second]).sum(axis=0)
+        _assert_binomial(both, num_rows, _STREAM_FIRE[first] * _STREAM_FIRE[second])
+        # NOTE: rows 2i and 2i + 1, in the same block.
+        again = (fired[0::2] & fired[1::2]).sum(axis=0)
+        _assert_binomial(again, num_rows // 2, _STREAM_FIRE**2)
+
+    @pytest.mark.parametrize("num_rows", [1, 2, 3, 5])
+    def test_small_blocks_give_every_row_its_probabilities(self, num_rows):
+        """A block of fewer rows than a power of two drops the trials past its rows."""
+        sampler = _stream_sampler(seed=2)
+        calls = 12_000
+        # NOTE: rows past the block's own hold a sentinel, which must survive.
+        out = np.full((num_rows + 8, int(_STREAM_BITS[-1])), 7, dtype=np.uint8)
+        rows = []
+        for _ in range(calls):
+            sampler.sample_words(out[:num_rows], sampler._tables.flips)
+            rows.append(out[:num_rows].copy())
+        assert np.all(out[num_rows:] == 7)
+        outcomes = _stream_outcomes(np.stack(rows))
+        for row in range(num_rows):
+            fired = (outcomes[:, row] != 0).sum(axis=0)
+            _assert_binomial(fired, calls, _STREAM_FIRE)
+        for c, probs in enumerate(_STREAM_CHANNELS):
+            counts = np.bincount(outcomes[..., c].ravel(), minlength=len(probs))
+            _assert_binomial(counts, calls * num_rows, probs)
+
+    def test_outcomes_do_not_depend_on_the_skips_before_them(self):
+        """A fault right after another picks its outcome as any fault does."""
+        probs = np.array([0.5, 0.3, 0.15, 0.05])
+        sampler = ChannelSampler([probs], np.eye(2, dtype=np.uint8), seed=5)
+        samples = sampler.sample(400_000)
+        outcome = samples[:, 0] + 2 * samples[:, 1]
+        # NOTE: a skip of 0 before a fault, within one block.
+        after_fault = outcome[1:][
+            (outcome[:-1] != 0) & (np.arange(1, len(outcome)) % _BLOCK_SHOTS != 0)
+        ]
+        after_fault = after_fault[after_fault != 0]
+        counts = np.bincount(after_fault, minlength=4)[1:]
+        _assert_binomial(counts, len(after_fault), probs[1:] / probs[1:].sum())
+
+    def test_blocks_draw_their_own_outcomes(self):
+        """Every block picks its faults' outcomes from a stream of its own seed."""
+        probs = np.array([0.0, 1 / 3, 1 / 3, 1 / 3])
+        sampler = ChannelSampler([probs], np.eye(2, dtype=np.uint8), seed=6)
+        blocks = sampler.sample(3 * _BLOCK_SHOTS).reshape(3, _BLOCK_SHOTS, 2)
+        assert not np.array_equal(blocks[0], blocks[1])
+        assert not np.array_equal(blocks[1], blocks[2])
+
+    @pytest.mark.parametrize("dense", [True, False])
+    def test_words_hold_the_faults_of_the_rows(self, dense):
+        """Dense rows, padded flips and overflow flips XOR in the faults of ``sample``."""
+        sampler = _stream_sampler(seed=3)
+        if dense:
+            num_f = sampler.signature_matrix.shape[1]
+            f_index, bit = np.arange(num_f), 7 * np.arange(num_f)
+        else:
+            f_index, bit = _stream_layout(sampler)
+        tables = sampler.word_tables(f_index, bit)
+        assert tables.padded.dense == dense
+        assert dense or len(tables.padded.over_word) > 0
+        num_rows = 2 * _BLOCK_SHOTS + 77
+        seeds = sampler.block_seeds(num_rows)
+        rows = sampler.sample(num_rows, seeds)
+        words = np.ones((num_rows, int(bit.max()) // 64 + 1), dtype=np.uint64)
+        sampler.sample_words(words, tables, seeds)
+        bits = np.unpackbits(words.view(np.uint8), axis=1, bitorder="little")
+        expected = np.zeros_like(bits)
+        expected[:, bit] = rows[:, f_index]
+        np.testing.assert_array_equal(bits, expected)
+
+    def test_samples_depend_on_neither_threads_nor_parts(self, monkeypatch):
+        """Blocks sampled in parallel, or in calls of whole blocks, give the serial rows."""
+        if _LIMIT < 2:
+            pytest.skip("needs 2 numba threads")
+        sampler = _stream_sampler(seed=4)
+        tables = sampler.word_tables(*_stream_layout(sampler))
+        num_rows = 5 * _BLOCK_SHOTS + 77
+        num_words = 33
+        seeds = sampler.block_seeds(num_rows)
+        constant = np.zeros(num_words, dtype=np.uint64)
+        constant[0] = 1
+        # NOTE: the bit of f-variable 1.
+        screen = np.zeros(num_words, dtype=np.uint64)
+        screen[1] = 2
+
+        def sample(threads):
+            numba.set_num_threads(threads)
+            words = np.empty((num_rows, num_words), dtype=np.uint64)
+            sampler.sample_words(words, tables, seeds)
+            screened = np.empty_like(words)
+            keep, kept = sampler.sample_screened_words(
+                screened, tables, seeds, constant, screen
+            )
+            return words, screened, keep, kept
+
+        original = numba.get_num_threads()
+        # NOTE: every call runs the parallel kernels when numba has threads.
+        monkeypatch.setattr(kernels, "PARALLEL_WORK", 1)
+        try:
+            serial = sample(1)
+            parallel = sample(min(4, _LIMIT))
+        finally:
+            numba.set_num_threads(original)
+        for got, expected in zip(parallel, serial, strict=True):
+            np.testing.assert_array_equal(got, expected)
+        words, screened, keep, kept = serial
+        np.testing.assert_array_equal(screened, words ^ constant)
+        np.testing.assert_array_equal(keep, (screened & screen == 0).all(axis=1))
+        blocks = np.arange(num_rows) // _BLOCK_SHOTS
+        np.testing.assert_array_equal(kept, np.bincount(blocks, weights=keep))
+        parts = np.empty_like(words)
+        for start, stop in [(0, 2 * _BLOCK_SHOTS), (2 * _BLOCK_SHOTS, num_rows)]:
+            part_seeds = seeds[start // _BLOCK_SHOTS : -(-stop // _BLOCK_SHOTS)]
+            sampler.sample_words(parts[start:stop], tables, part_seeds)
+        np.testing.assert_array_equal(parts, words)
+
+    @pytest.mark.parametrize("layout", ["bytes", "dense", "overflow"])
+    def test_the_block_kernel_runs_as_python(self, layout):
+        """``_sample_block`` as Python, which coverage sees, gives the compiled rows."""
+        sampler = _stream_sampler(seed=4)
+        num_f = sampler.signature_matrix.shape[1]
+        flips = {
+            "bytes": lambda: sampler._tables.flips,
+            "dense": lambda: sampler.word_tables(
+                np.arange(num_f), 3 * np.arange(num_f)
+            ),
+            "overflow": lambda: sampler.word_tables(*_stream_layout(sampler)),
+        }[layout]()
+        assert flips.padded.dense == (layout == "dense")
+        width = int(flips.word.max()) + 1
+        tables = sampler._kernel_tables(flips)
+        # NOTE: 300 rows, not a power of two, so some trials fall past the rows.
+        compiled = np.full((300, width), 5, dtype=flips.mask.dtype)
+        python = compiled.copy()
+        _sample_block(compiled, np.uint64(9), *tables)
+        # NOTE: the uint64 scalars wrap as they do in numba.
+        with np.errstate(over="ignore"):
+            vars(_sample_block)["py_func"](python, np.uint64(9), *tables)
+        assert compiled.any()
+        np.testing.assert_array_equal(python, compiled)
 
 
 @pytest.mark.parametrize("sparse", [False, True])

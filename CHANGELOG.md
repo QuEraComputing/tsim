@@ -44,6 +44,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   no longer run components with a single output without compiling them. A
   20-qubit Clifford circuit with `strategy="cat5"` samples 8 times faster and its
   first call takes 1.1 s instead of 1.8 s. Seeded samples are unchanged.
+- Noise sampling on the CPU is up to 3 times faster; among other changes,
+  channels that fire with the same probability share one sequence of random
+  trials. On one core, the detector sampler of a d=7 surface-code memory
+  experiment returns 48M bit-packed shots per second instead of 17M, and d=5
+  [magic state cultivation](https://arxiv.org/abs/2409.17595) 37M instead of
+  17M; circuits whose time goes into the state vector are unchanged. Samples for
+  a given seed on the CPU differ from earlier versions; they still depend on
+  neither `batch_size` nor the thread count.
 
 ## [1.1.0] - 2026-11-12
 
