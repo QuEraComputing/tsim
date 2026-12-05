@@ -83,7 +83,7 @@ def kernel(function: Callable) -> Callable:
     ``PARALLEL_WORK`` run serially, and so do calls on the worker threads of
     ``run_tasks`` and calls while numba has one thread. In the serial
     compilation every ``numba.prange`` is a plain range, so both compute the
-    same result.
+    same result. ``run.py_func`` is ``function`` itself, for tests.
     """
     serial = jit(function)
     # NOTE: numba names its cache files after the function, so the parallel
@@ -101,6 +101,8 @@ def kernel(function: Callable) -> Callable:
             return parallel(*args)
 
     run.__doc__ = function.__doc__
+    # NOTE: tests run kernels as Python, since coverage cannot see inside them.
+    vars(run)["py_func"] = function
     return run
 
 
