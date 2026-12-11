@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import gc
+import os
 import secrets
+import threading
 import warnings
 from dataclasses import dataclass, replace
 from math import ceil
@@ -219,6 +222,69 @@ def _write_direct_detectors(f, f_indices, flips, columns, postselect, out):
     return discarded
 
 
+class _GCPause:
+    """Pauses Python's cyclic garbage collector while any of its ``with`` blocks run.
+
+    The collector is process-wide, so concurrent blocks share one pause: the first
+    to start records whether the collector was enabled, and the last to end, also
+    by raising, restores that. A collector that was disabled stays disabled, a
+    block that ends in one thread does not restart it under one that still runs in
+    another, and a process forked meanwhile starts with it restored. Until the last
+    block ends, no thread's cyclic garbage is collected, and a ``gc.disable()`` in
+    another thread meanwhile is undone if the collector was enabled before.
+
+    A ``KeyboardInterrupt`` raised in the few instructions where a block starts can
+    leave the collector disabled, as for any context manager that changes state.
+    """
+
+    def __init__(self) -> None:
+        """Start with no block running."""
+        self._lock = threading.Lock()
+        self._depth = 0
+        self._was_enabled = False
+        # NOTE: a process forked while another thread compiles inherits the pause
+        # but not the compile that would end it. The lock is held across the fork,
+        # so that the child never sees the collector disabled before the count of
+        # blocks says so.
+        if hasattr(os, "register_at_fork"):
+            os.register_at_fork(
+                before=lambda: self._lock.acquire(),
+                after_in_parent=lambda: self._lock.release(),
+                after_in_child=self._end_after_fork,
+            )
+
+    def _end_after_fork(self) -> None:
+        """End the pause in a forked child, whose one thread is not compiling."""
+        # NOTE: the child's copy of the lock is held by the fork's own hook.
+        self._lock = threading.Lock()
+        if self._depth:
+            self._depth = 0
+            if self._was_enabled:
+                gc.enable()
+
+    def __enter__(self) -> None:
+        """Disable the collector if no other block runs."""
+        with self._lock:
+            if self._depth == 0:
+                self._was_enabled = gc.isenabled()
+                gc.disable()
+            self._depth += 1
+
+    def __exit__(self, *exc_info: object) -> None:
+        """Re-enable the collector if this block was the last and it was enabled."""
+        with self._lock:
+            self._depth -= 1
+            if self._depth == 0 and self._was_enabled:
+                gc.enable()
+
+
+# NOTE: while a large circuit compiles, the collector's full passes, each over
+# every live object, took 7-8% of the time on Python 3.12 (cain_15to1_d9,
+# msc_full_d5; 4-5% with 3.14's incremental collector), and the compile leaves no
+# cyclic garbage behind.
+_COMPILE_GC_PAUSE = _GCPause()
+
+
 def _nbytes(tree: object) -> int:
     if isinstance(tree, StatevectorComponent):
         return sum(array.nbytes for array in tree.tape)
@@ -384,14 +450,15 @@ class _CompiledSamplerBase:
             4
         )
 
-        prepared = prepare_graph(circuit, sample_detectors=sample_detectors)
-        self._program = compile_program(prepared, mode=mode, strategy=strategy)
+        with _COMPILE_GC_PAUSE:
+            prepared = prepare_graph(circuit, sample_detectors=sample_detectors)
+            self._program = compile_program(prepared, mode=mode, strategy=strategy)
 
-        self._channel_sampler = ChannelSampler(
-            channel_probs=prepared.channel_probs,
-            error_transform=prepared.error_transform,
-            seed=noise_seed,
-        )
+            self._channel_sampler = ChannelSampler(
+                channel_probs=prepared.channel_probs,
+                error_transform=prepared.error_transform,
+                seed=noise_seed,
+            )
 
         self.circuit = circuit
         self._num_detectors = prepared.num_detectors
