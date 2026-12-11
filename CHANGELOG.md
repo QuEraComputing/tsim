@@ -44,6 +44,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   no longer run components with a single output without compiling them. A
   20-qubit Clifford circuit with `strategy="cat5"` samples 8 times faster and its
   first call takes 1.1 s instead of 1.8 s. Seeded samples are unchanged.
+- Large quantum components compile faster with the default strategy. Finding
+  the axes of a component's Pauli rotations no longer tries every rotation
+  again after each one is placed, and the scheduler tests commutation faster.
+  A 20-qubit quantum volume circuit (4002 T gates) compiles in about half the
+  time (1.2 s instead of 2.6 s), and a d=3 stability experiment with 100 rounds
+  of coherent rotations in about 85 s instead of 113 s. Seeded samples are
+  unchanged.
 
 ## [1.1.0] - 2026-11-12
 

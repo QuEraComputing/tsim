@@ -45,6 +45,9 @@ References:
 
 from __future__ import annotations
 
+import functools
+import heapq
+from collections import defaultdict
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, fields
 from fractions import Fraction
@@ -92,11 +95,22 @@ def anticommute(
 ) -> np.ndarray:
     """Return which Paulis ``(x1, z1)`` anticommute with which Paulis ``(x2, z2)``.
 
-    Each row of an argument is a Pauli; a 1-D argument is one Pauli, whose axis
-    the result drops.
+    Each row of an argument is a Pauli as booleans; a 1-D argument is one
+    Pauli, whose axis the result drops.
     """
+    if x2.ndim == 1:
+        # NOTE: against one Pauli, which the scheduler asks for every op it
+        # tries, counting the overlaps costs as much as a product of float
+        # copies on small groups and a third less on large ones. A sum in uint8
+        # wraps modulo 256, which keeps its parity.
+        overlaps = (x1 & z2) ^ (z1 & x2)
+        return overlaps.sum(axis=-1, dtype=np.uint8) & 1 == 1
+    # NOTE: one product of the stacked parts, its count taken mod 2 as an
+    # integer, costs a third of two products and a float remainder.
     f = np.float32
-    return (x1.astype(f) @ z2.T.astype(f) + z1.astype(f) @ x2.T.astype(f)) % 2 == 1
+    left = np.hstack([x1, z1]).astype(f)
+    right = np.hstack([z2, x2]).astype(f)
+    return (left @ right.T).astype(np.int32) & 1 == 1
 
 
 @dataclass(frozen=True)
@@ -309,6 +323,21 @@ class _Reading:
                 outputs_by_bit[p] = (mask & ((1 << n) - 1), coins, rhs)
         self.outputs = [outputs_by_bit[b] for b in output_bits]
 
+    @functools.cached_property
+    def _adjacency(self) -> tuple[np.ndarray, np.ndarray]:
+        """Return the neighbour lists as ``(start, flat)``.
+
+        The neighbours of spider ``u`` are ``flat[start[u]:start[u + 1]]``.
+        """
+        start = np.zeros(self.num_spiders + 1, dtype=np.int64)
+        np.cumsum([mask.bit_count() for mask in self.neighbours], out=start[1:])
+        flat = np.fromiter(
+            (w for mask in self.neighbours for w in _bits(mask)),
+            dtype=np.int64,
+            count=int(start[-1]),
+        )
+        return start, flat
+
     def stabilizer(self, t: int) -> stim.PauliString:
         """Return ``K_T``, the product of ``K_u = X_u Z_N(u)`` over the spiders in ``t``.
 
@@ -317,15 +346,21 @@ class _Reading:
         neighbourhoods. ``XZ = -iY`` on the spiders in both ``t`` and ``z``: those
         of ``t`` with an odd number of neighbours in ``t``, an even number.
         """
-        z, twice_edges = 0, 0
-        for u in _bits(t):
-            z ^= self.neighbours[u]
-            twice_edges += (self.neighbours[u] & t).bit_count()
-        sign = (-1) ** (twice_edges // 2 + (t & z).bit_count() // 2)
         n = self.num_spiders
-        return stim.PauliString.from_numpy(
-            xs=_unmask(t, n), zs=_unmask(z, n), sign=sign
-        )
+        xs = _unmask(t, n)
+        # NOTE: sets of hundreds of spiders are common, so the neighbour lists of
+        # ``t`` are joined without a loop over its spiders: entry i of ``hits``
+        # is ``flat[i + shift]``, the shift of its list being the list's start
+        # minus the number of entries of the lists before it.
+        start, flat = self._adjacency
+        members = np.flatnonzero(xs)
+        degrees = start[members + 1] - start[members]
+        shift = np.repeat(start[members] - (np.cumsum(degrees) - degrees), degrees)
+        hits = flat[np.arange(len(shift)) + shift]
+        zs = np.bincount(hits, minlength=n) % 2 == 1
+        twice_edges = int(np.count_nonzero(xs[hits]))
+        sign = (-1) ** (twice_edges // 2 + int(np.count_nonzero(xs & zs)) // 2)
+        return stim.PauliString.from_numpy(xs=xs, zs=zs, sign=sign)
 
     def measured(self, mask: int) -> stim.PauliString:
         """Return the product of ``m_v`` over the spiders in ``mask``."""
@@ -460,14 +495,14 @@ def _rotation_axes(
     rotated at or before ``v``. The order is built from the back: a spider
     placed just before the placed ones may use them and the unrotated spiders
     in ``T``. That set only grows, so a spider that can be placed stays
-    placeable, and the greedy fails only if no order exists.
+    placeable, and the greedy fails only if no order exists. Each step places
+    the largest placeable spider.
 
     Raises:
         ValueError: If no order exists.
 
     """
     k_pattern, z_pattern = patterns
-    unplaced = sorted(reading.angle, reverse=True)
     allowed = sum(1 << u for u in range(reading.num_spiders) if u not in reading.angle)
     basis = _Basis()
     for u in _bits(allowed):
@@ -482,22 +517,39 @@ def _rotation_axes(
                 return 1 << u
         return basis.solve(z_pattern[v])
 
+    # NOTE: a spider is placeable once its Z pattern is in the span of the
+    # basis. Instead of every spider being tried again after each placement,
+    # each one waits with its pattern reduced by the basis, under the leading
+    # bit of that remainder: no basis vector has that bit, and only a new one
+    # with it can reduce the remainder further.
+    ready: list[int] = []  # placeable spiders, negated, as a heap
+    waiting: dict[int, list[tuple[int, int]]] = defaultdict(list)
+
+    def enqueue(v: int, rest: int) -> None:
+        if rest := basis.residue(rest):
+            waiting[rest.bit_length() - 1].append((v, rest))
+        else:
+            heapq.heappush(ready, -v)
+
+    for v in reading.angle:
+        enqueue(v, z_pattern[v])
     placed = []
-    while unplaced:
-        found = next(
-            ((k, t) for k, v in enumerate(unplaced) if (t := witness(v)) is not None),
-            None,
-        )
-        if found is None:
+    for _ in range(len(reading.angle)):
+        if not ready:
             raise ValueError(
                 "no rotation order makes every postselection commute "
                 "(the component has no flow)"
             )
-        k, t = found
-        v = unplaced.pop(k)
+        v = -heapq.heappop(ready)
+        t = witness(v)
+        assert t is not None
         placed.append((v, t))
+        new = basis.residue(k_pattern[v])
         basis.insert(k_pattern[v], 1 << v)
         allowed |= 1 << v
+        if new:
+            for w, rest in waiting.pop(new.bit_length() - 1, ()):
+                enqueue(w, rest)
     return placed[::-1]
 
 
@@ -556,6 +608,13 @@ class _Basis:
         """Return a combination of the inserted vectors that equals ``vector``, if any."""
         rest, combination = self._reduce(vector, 0)
         return None if rest else combination
+
+    def residue(self, vector: int) -> int:
+        """Return ``vector`` reduced by the inserted vectors, 0 if it is in their span.
+
+        A nonzero residue's leading bit is the leading bit of no inserted vector.
+        """
+        return self._reduce(vector, 0)[0]
 
     def _reduce(self, vector: int, combination: int) -> tuple[int, int]:
         while vector and (row := self.rows.get(vector.bit_length() - 1)):
