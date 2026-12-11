@@ -92,3 +92,15 @@ def test_sum_ignores_the_power_of_a_zero_term(gap, zero_first):
     if not zero_first:
         coeffs, power = coeffs[::-1], power[::-1]
     assert ExactScalarArray(coeffs, power).sum().to_complex() == pytest.approx(1)
+
+
+def test_to_scaled_keeps_a_value_below_the_smallest_float():
+    coeffs = jnp.array([[3, 0, 4, 0], [0, 0, 0, 0]], dtype=jnp.int32)
+    power = jnp.array([-2000, 77], dtype=jnp.int32)
+    scalar = ExactScalarArray(coeffs, power)
+    assert scalar.to_complex()[0] == 0
+
+    value, exponent = scalar.to_scaled()
+    assert value[0] == 3 + 4j
+    # NOTE: a zero scalar has a stale power; its exponent is 0.
+    assert exponent.tolist() == [-2000, 0]

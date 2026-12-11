@@ -45,6 +45,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   20-qubit Clifford circuit with `strategy="cat5"` samples 8 times faster and its
   first call takes 1.1 s instead of 1.8 s. Seeded samples are unchanged.
 
+### Fixed
+- The stabilizer-rank strategies (`cat5`, `bss`, `cutting`) sample components
+  with a few hundred random output bits. They failed with "a vanishing marginal
+  probability distribution" above about 250 qubits, because the probability of
+  the bits sampled so far fell below the smallest float32. The sampler now keeps
+  the power of two of that probability as an integer. Seeded samples are
+  unchanged.
+
 ## [1.1.0] - 2026-11-12
 
 Tsim 1.1 adds a GPU backend for Apple GPUs. For example, end-to-end
