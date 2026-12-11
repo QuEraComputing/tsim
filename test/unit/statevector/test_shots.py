@@ -8,7 +8,8 @@ import tsim.statevector.shared as shared
 import tsim.statevector.shots as shots_module
 from tsim.circuit import Circuit
 from tsim.noise.channels import _BLOCK_SHOTS
-from tsim.statevector.shots import bool_outputs, packed_outputs
+from tsim.statevector.shots import bool_outputs, packed_columns, packed_outputs
+from tsim.utils.kernels import PARALLEL_WORK
 
 # NOTE: flipped direct detectors and observables, unflipped ones, and two T
 # components, so that the outputs are reordered.
@@ -79,6 +80,40 @@ def test_noise_writes_each_outputs_f_part_and_each_key(name, rows):
     np.testing.assert_array_equal(bits[:, : program.num_outputs], expected)
     # NOTE: the bits past the outputs in their words stay zero.
     assert not bits[:, program.num_outputs : 64 * layout.output_words].any()
+
+
+@pytest.mark.parametrize(
+    "columns",
+    [
+        [],
+        [70],
+        [70, 3, 3, 74, 0],
+        # NOTE: runs that cross word boundaries and fill whole output words.
+        list(range(5, 139)),
+        list(range(64, 128)) + list(range(0, 64)),
+        [140, *range(1, 70), 139, *range(100, 180)],
+    ],
+)
+@pytest.mark.parametrize("kernel", ["serial", "parallel", "python"])
+def test_packed_columns_match_packbits(columns, kernel):
+    rng = np.random.default_rng(len(columns))
+    bits = rng.random((131, 192)) < 0.5
+    words = np.ascontiguousarray(shared.pack_bits(bits, 3))
+    columns = np.array(columns, dtype=np.int64)
+    expected = np.packbits(bits[:, columns], axis=1, bitorder="little")
+    runs = shots_module._runs(columns)
+    if kernel == "parallel":
+        result = np.empty_like(expected)
+        shots_module._pack(PARALLEL_WORK, words, runs, result)
+    elif kernel == "python":
+        result = np.empty_like(expected)
+        vars(shots_module._pack)["py_func"](words, runs, result)
+    else:
+        result = packed_columns(words, columns)
+        # NOTE: rows of just their bytes, which hold nothing else alive.
+        assert result.flags.c_contiguous and result.base is None
+    assert result.dtype == np.uint8
+    np.testing.assert_array_equal(result, expected)
 
 
 def test_unpacked_and_packed_outputs_match_packbits():
