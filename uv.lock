@@ -273,7 +273,7 @@ requires-dist = [
     { name = "psutil", specifier = ">=5.9.0" },
     { name = "pyobjc-framework-metal", marker = "platform_machine == 'arm64' and sys_platform == 'darwin'", specifier = ">=10.0" },
     { name = "stim", specifier = ">=1.15.0" },
-    { name = "stim-timeline-text", directory = "../stim-timeline-text" },
+    { name = "stim-timeline-text", url = "https://github.com/shalini9894/stim-timeline-text/archive/848da2802f68edb6e0e74ce868da1ba90c53bf1a.tar.gz" },
     { name = "zxparam", specifier = ">=0.1.0" },
 ]
 provides-extras = ["cuda12", "cuda13"]
@@ -3518,7 +3518,8 @@ wheels = [
 [[package]]
 name = "stim-timeline-text"
 version = "0.2.0"
-source = { directory = "../stim-timeline-text" }
+source = { url = "https://github.com/shalini9894/stim-timeline-text/archive/848da2802f68edb6e0e74ce868da1ba90c53bf1a.tar.gz" }
+sdist = { hash = "sha256:8a5c453445d26db53829882b6a07034da5422ec262fd4bb4dd8a0cbdef93e433" }
 
 [package.metadata]
 requires-dist = [

@@ -98,7 +98,8 @@ doc = [
 ]
 
 [tool.uv.sources]
-stim-timeline-text = { path = "../stim-timeline-text" }
+# NOTE: Remove this pin once stim-timeline-text 0.2.0 is on PyPI.
+stim-timeline-text = { url = "https://github.com/shalini9894/stim-timeline-text/archive/848da2802f68edb6e0e74ce868da1ba90c53bf1a.tar.gz" }
 tsim-dev = { path = "dev", editable = true }
 
 [tool.hatch.build.targets.wheel]
