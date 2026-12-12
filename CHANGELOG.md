@@ -32,6 +32,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   corrected ones.
 
 ### Changed
+- Timeline and timeslice SVG diagrams now render Tsim gates directly. Pauli
+  products show each axis and a shared signed rotation angle. U3 gates show
+  all three angles. The native renderer also reads positional tags in text
+  diagrams.
 - Parametric gate tags are now written in the positional form, which is the
   Tsim instruction itself: `R_X(0.1) 0` becomes `I[R_X(0.1)] 0` and
   `U3(0.1, 0.2, 0.3) 0` becomes `I[U3(0.1, 0.2, 0.3)] 0` (angles in units of

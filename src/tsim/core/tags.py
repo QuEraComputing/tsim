@@ -123,16 +123,3 @@ def format_parsed_parametric_tag(gate_name: str, params: dict[str, Fraction]) ->
     return format_parametric_tag(
         gate_name, *(params[name] for name in _PARAMETRIC_GATE_PARAMS[gate_name])
     )
-
-
-def format_keyword_parametric_tag(gate_name: str, params: dict[str, Fraction]) -> str:
-    """Format a parametric gate tag in the legacy form ``R_Z(theta=0.3*pi)``.
-
-    Tsim no longer emits this form; it exists only for external tools that do not
-    yet understand the positional form.
-    """
-    args = ", ".join(
-        f"{name}={float(params[name])}*pi"
-        for name in _PARAMETRIC_GATE_PARAMS[gate_name]
-    )
-    return f"{gate_name}({args})"
