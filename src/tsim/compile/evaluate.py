@@ -11,6 +11,35 @@ from tsim.compile.compile import CompiledScalarGraphs
 from tsim.core.exact_scalar import ExactScalarArray
 
 
+def _normalized(value: Array, exponent: Array) -> tuple[Array, Array]:
+    """Move the power of two of ``value`` into ``exponent``.
+
+    The larger of the real and imaginary part ends up in [0.5, 1), so two
+    numbers can be compared or added by their exponents alone. Zero keeps
+    exponent 0.
+    """
+    size = jnp.maximum(jnp.abs(value.real), jnp.abs(value.imag))
+    _, shift = jnp.frexp(size)
+    shift = jnp.where(size == 0, 0, shift)
+    value = jnp.ldexp(value.real, -shift) + 1j * jnp.ldexp(value.imag, -shift)
+    return value, jnp.where(size == 0, 0, exponent + shift)
+
+
+def _sum_scaled(values: Array, powers: Array) -> tuple[Array, Array]:
+    """Sum ``values * 2**powers`` over the last axis without forming the products."""
+    # NOTE: a float factor can be far from 1, so the size of a term is its
+    # normalized exponent, not its power alone. The largest one is the common
+    # exponent; a term that vanishes next to it is below float precision anyway.
+    values, powers = _normalized(values, powers)
+    nonzero = values != 0
+    exponent = jnp.max(
+        jnp.where(nonzero, powers, jnp.iinfo(jnp.int32).min), axis=-1, keepdims=True
+    )
+    exponent = jnp.where(jnp.any(nonzero, axis=-1, keepdims=True), exponent, 0)
+    scale = jnp.pow(2.0, jnp.where(nonzero, powers - exponent, 0))
+    return _normalized(jnp.sum(values * scale, axis=-1), exponent[..., 0])
+
+
 @jax.jit
 def evaluate_scaled(
     circuit: CompiledScalarGraphs, param_vals: Array
@@ -27,6 +56,8 @@ def evaluate_scaled(
     in only when the circuit has float terms.
 
     The result is ``value * 2**exponent`` per sample with an integer exponent.
+    With float factors the value is of order one; an exact sum keeps its int32
+    coefficients, so it lies within about 2**34 of one.
     The marginal probability of a few hundred output bits is far below the
     smallest float32, and a sampler only needs ratios of such numbers.
 
@@ -69,15 +100,7 @@ def evaluate_scaled(
         * circuit.float_terms.evaluate(param_vals)
         * prefactor.approximate_floatfactors
     )
-    # NOTE: the largest power of a nonzero term is the common exponent; terms far
-    # below it may vanish in the sum, as they would against that term anyway.
-    nonzero = values != 0
-    exponent = jnp.max(
-        jnp.where(nonzero, powers, jnp.iinfo(jnp.int32).min), axis=-1, keepdims=True
-    )
-    exponent = jnp.where(jnp.any(nonzero, axis=-1, keepdims=True), exponent, 0)
-    scale = jnp.pow(2.0, jnp.where(nonzero, powers - exponent, 0))
-    return jnp.sum(values * scale, axis=-1), exponent[..., 0]
+    return _sum_scaled(values, powers)
 
 
 @jax.jit

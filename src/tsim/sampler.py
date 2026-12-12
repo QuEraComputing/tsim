@@ -53,8 +53,10 @@ def _relative(value: jax.Array, value_exp: jax.Array, exponent: jax.Array) -> ja
     smallest float32, so the sampler never forms it. It keeps the power of two
     of the current prefix as an integer and works with values relative to it.
     """
-    # NOTE: a marginal is at most the one before it, so the shift is small; the
-    # clip only keeps a zero value, whose exponent means nothing, away from inf.
+    # NOTE: a value is of order one, or an exact sum of int32 coefficients within
+    # about 2**34 of it, and a marginal is at most the one before it. The shift
+    # stays inside the clip, which only keeps a zero value, whose exponent means
+    # nothing, away from inf.
     shift = jnp.clip(value_exp - exponent, -_MAX_SHIFT, _MAX_SHIFT)
     return jnp.abs(value) * jnp.pow(2.0, shift)
 
