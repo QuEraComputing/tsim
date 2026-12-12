@@ -802,7 +802,10 @@ class Circuit:
                     axis on each qubit of a Pauli product.
                 "timeslice-svg": An SVG image of the operations applied
                     between two TICK instructions in the circuit, with the
-                    operations laid out in 2d.
+                    operations laid out in 2D. In circuits with Tsim gates,
+                    successive operations on the same qubit within one tick
+                    appear in numbered panels. "Tick 0 / 2" is the second
+                    layer of tick 0.
                 "timeline-text": An ASCII text diagram of the operations
                     applied by the circuit over time, with Tsim's custom
                     gates rendered under their logical names rather than

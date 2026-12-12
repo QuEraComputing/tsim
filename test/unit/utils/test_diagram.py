@@ -77,6 +77,20 @@ def test_timeslice_svg_passes_rows_and_preserves_notebook_sizing():
     assert "height:225px" in horizontal._repr_html_()
 
 
+def test_timeslice_separates_operations_that_reuse_a_qubit():
+    circuit = Circuit("T 0\nR_Z(0.125) 0\nTICK\nH 0")
+    labels = _labels(str(circuit.diagram("timeslice-svg", tick=0)))
+    assert {"Tick 0 / 1", "Tick 0 / 2", "T", "RZ", "0.125π"} <= set(labels)
+    assert "H" not in labels
+
+
+def test_selected_timeline_iteration_keeps_measurement_numbering():
+    circuit = Circuit("REPEAT 3 {\nR_X(0.25) 0\nM 0\nTICK\n}\nH 0")
+    labels = _labels(str(circuit.diagram("timeline-svg", tick=2)))
+    assert {"RX", "0.25π", "rec[2]"} <= set(labels)
+    assert "H" not in labels and "REP3" not in labels
+
+
 @pytest.mark.parametrize("diagram_type", ["timeline-svg", "timeslice-svg"])
 def test_render_svg_labels_all_gates(
     diagram_type: Literal["timeline-svg", "timeslice-svg"],
