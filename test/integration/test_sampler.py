@@ -185,6 +185,41 @@ def test_components_of_one_shape_share_a_compilation(monkeypatch):
     np.testing.assert_array_equal(jitted, eager)
 
 
+@pytest.mark.parametrize("strategy", ["cat5", "bss", "cutting"])
+def test_stabilizer_rank_sampling_only_needs_ratios_of_marginals(monkeypatch, strategy):
+    # NOTE: the marginal of a few hundred random bits is below the smallest float32
+    # (2^-149), but a circuit that large takes minutes to compile. Scaling every
+    # marginal of a small circuit by 2^-2000 puts the sampler in the same place.
+    sampler = Circuit("""
+        H 0 1 2 3 4
+        CZ 0 1 1 2 2 3 3 4
+        T 0 2
+        H 0 1 2 3 4
+        M 0 1 2 3 4
+        """).compile_sampler(strategy=strategy, seed=3)
+    component = max(
+        (c for c in sampler._program.components if isinstance(c, CompiledComponent)),
+        key=lambda c: len(c.compiled_scalar_graphs),
+    )
+    f_params = jnp.asarray(sampler._channel_sampler.sample(256))
+    key = jax.random.key(7)
+
+    want, _, deviation = sampler_module._sample_component(component, f_params, key)
+    assert len(np.unique(np.asarray(want), axis=0)) > 1
+    assert float(deviation) < 1e-5
+
+    evaluate_scaled = sampler_module.evaluate_scaled
+
+    def tiny(circuit, params):
+        value, exponent = evaluate_scaled(circuit, params)
+        return value, exponent - 2000
+
+    monkeypatch.setattr(sampler_module, "evaluate_scaled", tiny)
+    got, _, tiny_deviation = sampler_module._sample_component(component, f_params, key)
+    np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
+    assert float(tiny_deviation) == float(deviation)
+
+
 @pytest.mark.parametrize(
     "code_task",
     [

@@ -233,6 +233,16 @@ class ExactScalarArray(eqx.Module):
         )
         return ExactScalarArray(result_coeffs, result_power)
 
+    def to_scaled(self) -> tuple[jax.Array, jax.Array]:
+        """Convert to ``(value, exponent)`` with the scalar equal to ``value * 2**exponent``.
+
+        The power of two stays an integer, so a scalar far below the smallest float
+        (2^-149 in float32) keeps its value. A zero scalar gets exponent 0: its own
+        power is stale, see ``_scalar_add_with_power``.
+        """
+        value = _scalar_to_complex(self.coeffs)
+        return value, jnp.where(value == 0, 0, self.power)
+
     def to_complex(self) -> jax.Array:
         """Convert to complex number."""
         c_val = _scalar_to_complex(self.coeffs)
