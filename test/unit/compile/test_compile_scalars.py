@@ -182,7 +182,7 @@ def test_scaled_evaluation_with_float_terms_returns_a_value_of_order_one(seed):
 
     value, exponent = evaluate_scaled(compiled, jnp.asarray(rows))
     value, exponent = np.asarray(value), np.asarray(exponent)
-    size = np.maximum(np.abs(value.real), np.abs(value.imag))
+    size = np.maximum(np.abs(np.real(value)), np.abs(np.imag(value)))
     assert np.all((size == 0) | ((size >= 0.5) & (size < 1)))
     assert np.all(exponent[size == 0] == 0)
 
