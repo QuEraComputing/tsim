@@ -7,7 +7,8 @@ column of bits in the *shot words*, and the noise sampler XORs a fault's columns
 straight into its shot's words: no f matrix is built. The outputs come first, in
 their original order, so the first ``num_outputs`` bits of a shot's words become
 its sample once the constants are XOR-ed in and the components have added their
-branch parts (``shared``).
+branch parts (``shared``). A component whose outputs read no measurement outcome
+is not run: like direct outputs, they are their f-parts and constants.
 
 ``ShotSampler`` samples a call's noise, then runs its components on a chunk of
 shots per thread. The noise blocks and every per-shot draw are seeded by the call
@@ -54,12 +55,13 @@ class ShotLayout:
         output_words: Number of words that hold the outputs.
         num_words: Number of words per shot.
         constant: Each output's constant (direct flips, component constants).
-        direct: Whether each output is a direct output.
-        direct_f: Each direct output's f-variable, -1 for a constant or another
-            output.
-        components: The statevector components.
+        noise_only: Whether each output is its noise bits XOR its constant: a
+            direct output, or an output of a component that is not run.
+        components: The statevector components that run: those with an output
+            that reads a measurement outcome.
         keys: Each component's key basis.
         key_starts: First shot word of each component's key.
+        flips: ``(f, bit)``: f-variable ``f[j]`` flips shot-word bit ``bit[j]``.
         noise: The words each fault outcome flips.
 
     """
@@ -68,11 +70,11 @@ class ShotLayout:
     output_words: int
     num_words: int
     constant: np.ndarray
-    direct: np.ndarray
-    direct_f: np.ndarray
+    noise_only: np.ndarray
     components: tuple[StatevectorComponent, ...]
     keys: tuple[KeyBasis, ...]
     key_starts: tuple[int, ...]
+    flips: tuple[np.ndarray, np.ndarray]
     noise: WordTables
 
 
@@ -81,12 +83,10 @@ def shot_layout(program: CompiledProgram, channels: ChannelSampler) -> ShotLayou
     num_outputs = program.num_outputs
     output_words = -(-num_outputs // 64)
     constant = np.zeros(num_outputs, dtype=bool)
-    direct = np.zeros(num_outputs, dtype=bool)
+    noise_only = np.zeros(num_outputs, dtype=bool)
     outputs = program.output_order[: len(program.direct_f_indices)]
     constant[outputs] = program.direct_flips
-    direct[outputs] = True
-    direct_f = np.full(num_outputs, -1, dtype=np.int64)
-    direct_f[outputs] = program.direct_f_indices
+    noise_only[outputs] = True
     # NOTE: the shot-word bits that each f-variable flips, as (f-variable, bit).
     sets = program.direct_f_indices >= 0
     f_index, bit = [program.direct_f_indices[sets]], [outputs[sets]]
@@ -100,6 +100,12 @@ def shot_layout(program: CompiledProgram, channels: ChannelSampler) -> ShotLayou
         f_index.append(selection[f])
         bit.append(np.asarray(component.output_indices, dtype=np.int64)[slot])
         constant[list(component.output_indices)] = tape.output_const
+        # NOTE: outputs that read no measurement outcome are their noise bits and
+        # constants, as direct outputs are, so their tape need not run: those of
+        # a component whose outputs are all determined (``peel``), for example.
+        if not tape.output_row[:, len(selection) :].any():
+            noise_only[list(component.output_indices)] = True
+            continue
         key = key_basis(component)
         row, f = np.nonzero(key.rows)
         f_index.append(selection[f])
@@ -108,17 +114,18 @@ def shot_layout(program: CompiledProgram, channels: ChannelSampler) -> ShotLayou
         keys.append(key)
         key_starts.append(word)
         word += -(-len(key.rows) // 64)
+    flips = (np.concatenate(f_index), np.concatenate(bit))
     return ShotLayout(
         num_outputs=num_outputs,
         output_words=output_words,
         num_words=word,
         constant=constant,
-        direct=direct,
-        direct_f=direct_f,
+        noise_only=noise_only,
         components=tuple(components),
         keys=tuple(keys),
         key_starts=tuple(key_starts),
-        noise=channels.word_tables(np.concatenate(f_index), np.concatenate(bit)),
+        flips=flips,
+        noise=channels.word_tables(*flips),
     )
 
 
@@ -127,8 +134,9 @@ class ShotPlan:
     """How to finish a layout's shots under a postselection mask.
 
     Attributes:
-        screen: The postselected direct outputs, as words: a shot with one of
-            them set is discarded before the components.
+        screen: The postselected outputs of the noise alone (``noise_only``),
+            as words: a shot with one of them set is discarded before the
+            components.
         programs: Each component's lane program.
         rejected: Whether any detector is postselected: if so, only the shots
             that pass the screen and every component are returned.
@@ -157,7 +165,7 @@ def shot_plan(
         )
     )
     return ShotPlan(
-        screen=shared.pack_bits(postselected & layout.direct, words),
+        screen=shared.pack_bits(postselected & layout.noise_only, words),
         programs=programs,
         rejected=bool(postselected.any()),
     )
@@ -382,14 +390,13 @@ class ShotSampler:
         self._plans: dict[bytes, ShotPlan] = {}
         self._widest = max((c.width for c in self._layout.components), default=0)
         self._direct_tables: WordTables | None = None
-        # NOTE: noise words of a program without components, reused by the calls
+        # NOTE: noise words of a layout without components, reused by the calls
         # that screen them, since only their survivors are returned.
         self._scratch: np.ndarray | None = None
         self._scratch_lock = threading.Lock()
         if not self._layout.components:
-            f = self._layout.direct_f
-            sets = np.flatnonzero(f >= 0)
-            self._direct_tables = channels.word_tables(f[sets], sets, bits=1)
+            # NOTE: without components to run, every flipped bit is an output's.
+            self._direct_tables = channels.word_tables(*self._layout.flips, bits=1)
         # NOTE: lane counts of the latest chunks, for tests and diagnostics.
         self.sharing_stats: deque[dict] = deque(maxlen=10_000)
         peak = self.bytes_per_shot()
@@ -584,8 +591,8 @@ class ShotSampler:
     ) -> np.ndarray:
         """Return the output words of the shots that pass postselection, of ``shots``.
 
-        For a program without components, which postselects direct detectors
-        only, all of them in the screen. Each noise block is screened while it is
+        For a layout without components, which postselects outputs of the noise
+        alone, all of them in the screen. Each noise block is screened while it is
         in cache, and the survivors are copied out of words that later calls
         reuse: fresh memory would cost a page fault per 4 kB.
         """
@@ -615,7 +622,7 @@ class ShotSampler:
         flip: np.ndarray | None = None,
         batch_size: int | None = None,
     ) -> np.ndarray:
-        """Return every output bit of a program without components, as booleans.
+        """Return every output bit of a layout without components, as booleans.
 
         The noise sampler writes them straight into the rows. The samples equal
         those of ``sample``. ``flip`` is as in ``sample``; ``batch_size`` does not

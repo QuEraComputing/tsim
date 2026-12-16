@@ -57,6 +57,8 @@ of width 1 run anywhere from about 1 to 100 million shots per second on one core
 
 Why the width is often small: ZX simplification absorbs the Clifford gates, so only the
 non-Clifford rotations and the measurements that interact with them reach the state vector.
+Measurements that T gates leave determined, such as the checks after a transversal T gate,
+do not reach it either, as long as those T gates commute and no noise flips them.
 Adding Clifford structure around a non-Clifford core leaves the width unchanged and moves the
 cost elsewhere. Distance-5 cultivation has width 6 both as a 42-qubit inject-and-cultivate
 circuit and as a 463-qubit end-to-end circuit with a surface-code escape stage. The end-to-end
