@@ -20,6 +20,7 @@ import sys
 import threading
 from collections import deque
 from dataclasses import dataclass
+from functools import cached_property
 
 import numba
 import numpy as np
@@ -29,15 +30,25 @@ import tsim.statevector.shared as shared
 from tsim.core.types import CompiledProgram
 from tsim.noise.channels import _BLOCK_SHOTS, ChannelSampler, WordTables
 from tsim.statevector.program import STABILIZER_RANK_HINT, StatevectorComponent
-from tsim.statevector.shared import KeyBasis, LaneProgram, key_basis, lane_program
+from tsim.statevector.shared import (
+    KeyBasis,
+    LaneProgram,
+    LaneScratch,
+    SharingProgram,
+    key_basis,
+    lane_program,
+    sharing_program,
+)
 from tsim.utils.kernels import PARALLEL_WORK, jit, kernel, run_tasks
 
 # NOTE: beyond 2^16 shots a chunk costs memory without sharing more, and below
 # 2^8 its fixed costs dominate.
 MAX_CHUNK_SHOTS = 2**16
 MIN_CHUNK_SHOTS = 2**8
-# NOTE: the most scratch memory a sampler keeps between calls.
+# NOTE: the most scratch memory a sampler, or a thread for ``run_lanes``, keeps
+# between calls.
 MAX_SCRATCH_BYTES = 2**24
+_LANE_SCRATCH = threading.local()
 
 
 def memory_budget() -> int:
@@ -129,15 +140,40 @@ class ShotPlan:
     Attributes:
         screen: The postselected direct outputs, as words: a shot with one of
             them set is discarded before the components.
-        programs: Each component's lane program.
+        sharing: Each component's program for ``shared.run_lanes``.
         rejected: Whether any detector is postselected: if so, only the shots
             that pass the screen and every component are returned.
+        layout: The layout.
+        postselected: Whether each output is postselected.
 
     """
 
     screen: np.ndarray
-    programs: tuple[LaneProgram, ...]
+    sharing: tuple[SharingProgram, ...]
     rejected: bool
+    layout: ShotLayout
+    postselected: np.ndarray
+
+    @cached_property
+    def programs(self) -> tuple[LaneProgram, ...]:
+        """Return each component's lane program, which the GPU tapes run."""
+        layout = self.layout
+        return tuple(
+            lane_program(
+                component,
+                key,
+                key_start,
+                self.postselected[list(component.output_indices)],
+            )
+            for component, key, key_start in zip(
+                layout.components, layout.keys, layout.key_starts, strict=True
+            )
+        )
+
+    @cached_property
+    def scratch_width(self) -> int:
+        """Return the words per shot of scratch that ``shared.run_lanes`` needs."""
+        return max(map(shared.scratch_width, self.sharing), default=0)
 
 
 def shot_plan(
@@ -149,7 +185,7 @@ def shot_plan(
     if mask is not None:
         postselected[:num_detectors] = mask
     programs = tuple(
-        lane_program(
+        sharing_program(
             component, key, key_start, postselected[list(component.output_indices)]
         )
         for component, key, key_start in zip(
@@ -158,8 +194,10 @@ def shot_plan(
     )
     return ShotPlan(
         screen=shared.pack_bits(postselected & layout.direct, words),
-        programs=programs,
+        sharing=programs,
         rejected=bool(postselected.any()),
+        layout=layout,
+        postselected=postselected,
     )
 
 
@@ -301,6 +339,23 @@ def _shrink(words: np.ndarray, rows: int) -> np.ndarray:
     return words
 
 
+def _lane_scratch(shots: int, width: int) -> LaneScratch:
+    """Return this thread's scratch for ``shared.run_lanes``, for ``shots`` and ``width``.
+
+    A thread keeps its scratch between calls, up to ``MAX_SCRATCH_BYTES``, so
+    that a chunk does not page in new memory.
+    """
+    held = getattr(_LANE_SCRATCH, "scratch", None)
+    if held is not None:
+        if len(held.flags) >= shots and held.wide.shape[1] >= width:
+            return held
+        shots, width = max(shots, len(held.flags)), max(width, held.wide.shape[1])
+    scratch = shared.lane_scratch(shots, width)
+    if sum(array.nbytes for array in scratch) <= MAX_SCRATCH_BYTES:
+        _LANE_SCRATCH.scratch = scratch
+    return scratch
+
+
 def bool_outputs(words: np.ndarray, columns: np.ndarray) -> np.ndarray:
     """Return the output bits ``columns`` of every shot as booleans."""
     columns = np.asarray(columns, dtype=np.int64)
@@ -390,7 +445,10 @@ class ShotSampler:
             f = self._layout.direct_f
             sets = np.flatnonzero(f >= 0)
             self._direct_tables = channels.word_tables(f[sets], sets, bits=1)
-        # NOTE: lane counts of the latest chunks, for tests and diagnostics.
+        # NOTE: lane counts of the latest chunks, for tests and diagnostics: the
+        # first lanes of a chunk's component (one, one per key when grouped by
+        # key, or one per live shot without sharing), the most lanes at once, the lanes at the end and the shots
+        # pruned.
         self.sharing_stats: deque[dict] = deque(maxlen=10_000)
         peak = self.bytes_per_shot()
         if self._layout.components and peak > memory_budget():
@@ -410,8 +468,8 @@ class ShotSampler:
     def bytes_per_shot(self) -> int:
         """Return the peak memory of one shot.
 
-        That is its words, its own lane at worst, and 32 bytes for its place in
-        the executor's shot lists.
+        That is its words, its own lane at worst (``shared.lane_bytes``) and 32
+        bytes for the chunk's arrays.
         """
         lane = max(
             map(shared.lane_bytes, self._layout.components, self._layout.keys),
@@ -703,11 +761,14 @@ class ShotSampler:
         """
         _screen(rows, constant, plan.screen, alive)
         stats = []
+        scratch = None
         for component, program, seed in zip(
-            self._layout.components, plan.programs, seeds, strict=True
+            self._layout.components, plan.sharing, seeds, strict=True
         ):
             if not alive.any():
                 break
+            if scratch is None:
+                scratch = _lane_scratch(len(rows), plan.scratch_width)
             stats.append(
                 shared.run_lanes(
                     len(rows) << component.width,
@@ -717,7 +778,10 @@ class ShotSampler:
                     seed,
                     self._share,
                     program,
+                    constant,
+                    *scratch,
                     shared._POISON,
+                    shared._BUCKET_COST,
                     PARALLEL_WORK,
                     threads,
                 )

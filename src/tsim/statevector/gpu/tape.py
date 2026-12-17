@@ -12,9 +12,10 @@ The same tape is written in each backend's language (``Dialect``); a backend's
 prelude defines the helpers that it calls (``draw``, ``draw_one``, ``cmul``,
 ``cmac``, ``cmac_i``, ``par``, ``deviate``).
 
-The tape function follows ``shared.run_lanes`` for one shot on its own lane: its
-lane symbols are the key, the postselected f-parts and its branch bits; it draws
-a measurement's outcome as the CPU executor does, by its seed, shot and action;
+The tape function runs a component's ``shared.LaneProgram`` for one shot on its
+own lane: its lane symbols are the key, the postselected f-parts and its branch
+bits; it draws a measurement's outcome as the CPU executor (``shared.run_lanes``)
+does, by its seed, shot and action;
 a postselected output that reads 1 ends it (its *grave* is that action); at the
 end it adds its branch parts, coins and hidden outputs to the shot's words.
 The actions before the first one that reads a lane symbol run alike for every

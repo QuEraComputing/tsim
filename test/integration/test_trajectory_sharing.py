@@ -3,6 +3,7 @@
 from test.helpers.gen import gen_stim_circuit
 from test.helpers.statevector import (
     CIRCUITS,
+    SHARING_CIRCUITS,
     assert_counts_match,
     set_sharing,
     shot_sampler,
@@ -214,10 +215,11 @@ def threads():
 
 @pytest.mark.parametrize("postselect", [False, True])
 @pytest.mark.parametrize("reference", [False, True])
+@pytest.mark.parametrize("text", [GHZ_WITH_DIRECT_DETECTOR, *SHARING_CIRCUITS.values()])
 def test_samples_depend_on_neither_threads_nor_batches_nor_sharing(
-    postselect, reference, threads
+    text, postselect, reference, threads
 ):
-    circuit = Circuit(GHZ_WITH_DIRECT_DETECTOR)
+    circuit = Circuit(text)
     mask = np.ones(circuit.num_detectors, dtype=bool) if postselect else None
 
     def sample(count, batch_size, sharing):
@@ -274,10 +276,14 @@ def test_parallel_amplitude_loops_give_the_serial_samples(
         return sampler.sample(200, append_observables=True, postselection_mask=mask)
 
     serial = sample(1)
-    # NOTE: a call of one chunk on several threads runs its amplitude loops in
-    # parallel chunks once their work reaches PARALLEL_WORK.
+    # NOTE: a call of one chunk on several threads runs alone, on the kernels'
+    # parallel compilation, whose amplitude loops run in parallel chunks once
+    # their work reaches PARALLEL_WORK.
     monkeypatch.setattr(kernels, "PARALLEL_WORK", 1)
     monkeypatch.setattr(shots_module, "PARALLEL_WORK", 1)
+    monkeypatch.setattr(
+        shots_module.ShotSampler, "_schedule", lambda self, shots, *_: (shots, 1)
+    )
     np.testing.assert_array_equal(sample(4), serial)
 
 
