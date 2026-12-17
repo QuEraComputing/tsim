@@ -18,7 +18,7 @@ from zxparam import Graph
 from tsim.core.params import ParamLayout
 from tsim.statevector.pbc import ComponentLayout, read_pauli_ops
 from tsim.statevector.plan import MeasureActive, MeasureDormant, Plan, Rotate, plan
-from tsim.statevector.schedule import schedule
+from tsim.statevector.schedule import precedence, schedule
 
 ROTATE_DIAG = 0
 ROTATE = 1
@@ -126,7 +126,9 @@ def plan_component(
             "strategy='active_statevector' could not read the component with outputs "
             f"{outputs}: {error}. {STABILIZER_RANK_HINT}"
         ) from error
-    scheduled = schedule(ops)
+    # NOTE: both schedules below share the ops' precedence, quadratic to find.
+    precedences = precedence(ops)
+    scheduled = schedule(ops, precedences=precedences)
     if scheduled.width > MAX_WIDTH:
         raise ValueError(
             f"strategy='active_statevector' needs {scheduled.width} active qubits for the "
@@ -138,7 +140,7 @@ def plan_component(
     # rotations. Where that frees none that a rotation reuses, running them late
     # leaves more of the tape before the first action that depends on the shot,
     # which runs once for all shots (``shared.common_prefix``).
-    deferred = schedule(ops, defer=True)
+    deferred = schedule(ops, defer=True, precedences=precedences)
     if deferred.width <= scheduled.width:
         later = plan(ops, deferred)
         if _shot_work(later) < _shot_work(planned):
