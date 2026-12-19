@@ -797,25 +797,23 @@ class Circuit:
                 "timeline-svg": An SVG image of the operations applied by
                     the circuit over time. Includes annotations showing the
                     measurement record index that each measurement writes
-                    to, and the measurements used by detectors.
+                    to, and the measurements used by detectors. Both SVG
+                    modes show rotation angles in units of π and label the
+                    axis on each qubit of a Pauli product.
                 "timeslice-svg": An SVG image of the operations applied
                     between two TICK instructions in the circuit, with the
-                    operations laid out in 2d.
+                    operations laid out in 2D. In circuits with Tsim gates,
+                    successive operations on the same qubit within one tick
+                    appear in numbered panels. "Tick 0 / 2" is the second
+                    layer of tick 0.
                 "timeline-text": An ASCII text diagram of the operations
                     applied by the circuit over time, with Tsim's custom
                     gates rendered under their logical names rather than
                     the Clifford placeholders used to store them.
-            tick: Required for time slice diagrams. Specifies
-                which TICK instruction, or range of TICK instructions, to
-                slice at. Note that the first TICK instruction in the
-                circuit corresponds tick=1. The value tick=0 refers to the
-                very start of the circuit.
-
-                Passing `range(A, B)` for a detector slice will show the
-                slices for ticks A through B including A but excluding B.
-
-                Passing `range(A, B)` for a time slice will show the
-                operations between tick A and tick B.
+            tick: Select one tick or a range of ticks for an SVG diagram.
+                Tick 0 starts at the beginning of the circuit, and tick 1
+                starts at the first TICK. `range(A, B)` includes tick A and
+                excludes tick B. By default, show the full circuit.
             rows: In diagrams that have multiple separate pieces, such as timeslice
                 diagrams and detslice diagrams, this controls how many rows of
                 pieces there will be. If not specified, a number of rows that creates
@@ -862,7 +860,6 @@ class Circuit:
                 self._stim_circ,
                 type,
                 tick=tick,
-                filter_coords=filter_coords,
                 rows=rows,
                 width=width,
                 height=height,
