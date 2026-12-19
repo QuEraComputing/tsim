@@ -78,6 +78,9 @@
     ]
   },
   "navbar": {
+    "links": [
+      { "label": "Bloqade docs", "href": "https://bloqade.quera.com/docs/run/tsim/" }
+    ],
     "primary": {
       "type": "github",
       "href": "https://github.com/QuEraComputing/tsim"
