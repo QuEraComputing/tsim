@@ -179,6 +179,10 @@ def parse_stim_circuit(stim_circuit: stim.Circuit) -> GraphBuilder:
     Returns:
         A GraphBuilder containing the ZX graph and all auxiliary data.
 
+    Raises:
+        ValueError: When an instruction is malformed or refers to a measurement
+            record before the first measurement.
+
     """
     builder = GraphBuilder()
 
@@ -201,6 +205,14 @@ def parse_stim_circuit(stim_circuit: stim.Circuit) -> GraphBuilder:
                 f"Sweep bit targets (e.g. sweep[N]) are not supported "
                 f"in instruction {str(instruction)!r}"
             )
+
+        for t in instruction.targets_copy():
+            if t.is_measurement_record_target and -t.value > builder.num_records:
+                raise ValueError(
+                    f"rec[{t.value}] refers to a measurement record before the "
+                    f"first measurement ({builder.num_records} recorded so far) "
+                    f"in instruction {str(instruction)!r}"
+                )
 
         if name == "S" and is_t_tag(instruction.tag):
             name = "T"

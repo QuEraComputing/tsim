@@ -133,6 +133,11 @@ class GraphBuilder:
         return list(self._records)
 
     @property
+    def num_records(self) -> int:
+        """The number of measurement records so far."""
+        return len(self._records)
+
+    @property
     def detectors(self) -> list[Vertex]:
         """The detector spiders, in order (``det[i]``)."""
         return list(self._detectors)
