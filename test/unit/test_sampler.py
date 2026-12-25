@@ -1,5 +1,7 @@
+import gc
 import subprocess
 import sys
+import threading
 import warnings
 from test.helpers.statevector import shot_sampler
 from unittest.mock import patch
@@ -10,6 +12,7 @@ import pytest
 import tsim.sampler as sampler_module
 import tsim.statevector.shared as shared
 from tsim.circuit import Circuit
+from tsim.core.builder import MAX_CORRELATED_ERROR_BITS
 from tsim.statevector.shots import ShotSampler
 from tsim.utils.kernels import PARALLEL_WORK
 
@@ -849,3 +852,192 @@ def test_metal_device_raises_where_metal_cannot_run(monkeypatch):
         warnings.simplefilter("error")
         sampler = Circuit(NOISY_T_STATE).compile_detector_sampler(seed=1)
     assert sampler.stats.device == "cpu"
+
+
+@pytest.fixture()
+def restore_gc():
+    """Leave the garbage collector enabled or disabled as it was before the test."""
+    enabled = gc.isenabled()
+    yield
+    if enabled:
+        gc.enable()
+    else:
+        gc.disable()
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_compiling_pauses_the_garbage_collector_and_restores_it(
+    monkeypatch, restore_gc, enabled
+):
+    states = []
+    compile_program = sampler_module.compile_program
+
+    def spy(*args, **kwargs):
+        states.append(gc.isenabled())
+        return compile_program(*args, **kwargs)
+
+    monkeypatch.setattr(sampler_module, "compile_program", spy)
+    if enabled:
+        gc.enable()
+    else:
+        gc.disable()
+    Circuit(NOISY_T_STATE).compile_detector_sampler(seed=1)
+    assert states == [False]
+    assert gc.isenabled() == enabled
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_a_compile_that_raises_restores_the_garbage_collector(restore_gc, enabled):
+    # NOTE: a chain with more links and components than the limit raises while
+    # the circuit is parsed, inside the compile.
+    first, *others = [f"X{q}" for q in range(MAX_CORRELATED_ERROR_BITS + 1)]
+    chain = f"E(0.01) {first}\n" + "".join(
+        f"ELSE_CORRELATED_ERROR(0.01) {link}\n" for link in others
+    )
+    circuit = Circuit(chain + "M 0\nDETECTOR rec[-1]")
+    if enabled:
+        gc.enable()
+    else:
+        gc.disable()
+    with pytest.raises(ValueError, match="outcomes"):
+        circuit.compile_detector_sampler(seed=1)
+    assert gc.isenabled() == enabled
+
+
+def test_the_garbage_collector_stays_paused_until_the_last_thread_resumes(restore_gc):
+    pause = sampler_module._GCPause()
+    first_paused, second_paused, first_resumed = (threading.Event() for _ in range(3))
+    states = []
+
+    def first():
+        with pause:
+            first_paused.set()
+            assert second_paused.wait(10)
+        first_resumed.set()
+
+    def second():
+        assert first_paused.wait(10)
+        with pause:
+            second_paused.set()
+            assert first_resumed.wait(10)
+            states.append(gc.isenabled())
+
+    gc.enable()
+    threads = [threading.Thread(target=first), threading.Thread(target=second)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert states == [False]
+    assert gc.isenabled()
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_a_forked_child_ends_the_pause_it_inherited(restore_gc, enabled):
+    # NOTE: the child's hook runs here as in a child, so that coverage sees it; the
+    # fork tests below run it in real children, which coverage does not follow.
+    pause = sampler_module._GCPause()
+    if enabled:
+        gc.enable()
+    else:
+        gc.disable()
+    pause.__enter__()
+    held = pause._lock
+    held.acquire()
+    pause._end_after_fork()
+    assert gc.isenabled() == enabled
+    assert pause._lock is not held and not pause._lock.locked()
+    with pause:
+        assert not gc.isenabled()
+    assert gc.isenabled() == enabled
+    held.release()
+    pause._end_after_fork()
+    assert gc.isenabled() == enabled
+
+
+_FORK_CHECK = """
+import gc
+import os
+import threading
+
+from tsim.sampler import _GCPause
+
+pause = _GCPause()
+paused, resume = threading.Event(), threading.Event()
+
+
+def compile_():
+    with pause:
+        paused.set()
+        resume.wait(10)
+
+
+thread = threading.Thread(target=compile_)
+thread.start()
+assert paused.wait(10)
+pid = os.fork()
+if pid == 0:
+    code = 1
+    try:
+        enabled = gc.isenabled()
+        with pause:
+            pass
+        code = 0 if enabled and gc.isenabled() else 2
+    finally:
+        os._exit(code)
+resume.set()
+thread.join()
+assert os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) == 0, "paused in the child"
+assert gc.isenabled()
+"""
+
+
+# NOTE: forks while another thread starts and ends pauses as fast as it can; a
+# fork between its gc.disable() and its count of blocks left the child paused for
+# good (about 1 fork in 20 before the lock was held across forks).
+_FORK_RACE = """
+import gc
+import os
+import threading
+
+from tsim.sampler import _GCPause
+
+pause = _GCPause()
+stop = threading.Event()
+
+
+def compile_():
+    while not stop.is_set():
+        with pause:
+            pass
+
+
+thread = threading.Thread(target=compile_)
+thread.start()
+paused = 0
+for _ in range(200):
+    pid = os.fork()
+    if pid == 0:
+        with pause:
+            pass
+        os._exit(0 if gc.isenabled() else 1)
+    paused += os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+stop.set()
+thread.join()
+assert paused == 0, f"{paused} of 200 forked children stayed paused"
+assert gc.isenabled()
+"""
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="forks a process")
+def test_a_process_forked_while_a_pause_starts_gets_its_collector_back():
+    command = [sys.executable, "-W", "ignore::DeprecationWarning", "-c", _FORK_RACE]
+    subprocess.run(command, check=True, timeout=120)  # noqa: S603
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="forks a process")
+def test_a_process_forked_while_a_thread_compiles_gets_its_collector_back():
+    # NOTE: a fresh interpreter, so that the fork does not copy the threads that
+    # other tests start (JAX's, numba's).
+    command = [sys.executable, "-W", "ignore::DeprecationWarning", "-c", _FORK_CHECK]
+    subprocess.run(command, check=True, timeout=120)  # noqa: S603
