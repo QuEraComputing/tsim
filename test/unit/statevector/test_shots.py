@@ -1,4 +1,5 @@
 import sys
+import weakref
 from test.helpers.statevector import CIRCUITS, shot_sampler
 
 import numpy as np
@@ -749,3 +750,78 @@ def test_shot_sampler_enforces_cgroup_cap_for_compilation_and_scheduling(
     capped_sampler = shot_sampler(capped)
     assert capped_sampler._schedule(64, None, 10) == (1, 4)
     np.testing.assert_array_equal(capped.sample(64), uncapped.sample(64))
+
+
+@pytest.mark.parametrize("bit_packed", [False, True])
+def test_multipart_sample_refreshes_memory_budget_before_scheduling_each_part(
+    monkeypatch, tmp_path, bit_packed
+):
+    circuit = Circuit(TWO_T_COMPONENTS)
+    shots = 3 * _BLOCK_SHOTS + 64
+    expected = circuit.compile_detector_sampler(seed=11).sample(
+        shots, append_observables=True, bit_packed=bit_packed
+    )
+
+    root = _configure_fake_cgroup(monkeypatch, tmp_path, "0::/\n", 64 * 2**30)
+    (root / "memory.max").write_text("max\n", encoding="utf-8")
+    (root / "memory.current").write_text("0\n", encoding="utf-8")
+    sampler = circuit.compile_detector_sampler(seed=11)
+    executor = shot_sampler(sampler)
+    per_shot = executor.bytes_per_shot()
+
+    # Initial budget fits 2 * _BLOCK_SHOTS words (part = 2 * _BLOCK_SHOTS < shots).
+    word_step = 2 * 8 * executor.layout.num_words
+    limit = 2 * word_step * (3 * _BLOCK_SHOTS - 1)
+    assert limit > 2 * 256 * per_shot
+    assert (256 * per_shot) // word_step < 2 * _BLOCK_SHOTS
+    (root / "memory.max").write_text(f"{limit}\n", encoding="utf-8")
+    monkeypatch.setattr(shots_module.numba, "get_num_threads", lambda: 8)
+
+    part_budgets = iter((256 * per_shot, 64 * per_shot, 4 * per_shot))
+    real_sample_words = executor._channels.sample_words
+
+    def sample_words_and_grow_usage(*args, **kwargs):
+        result = real_sample_words(*args, **kwargs)
+        next_budget = next(part_budgets)
+        (root / "memory.current").write_text(
+            f"{limit - 2 * next_budget}\n", encoding="utf-8"
+        )
+        return result
+
+    monkeypatch.setattr(executor._channels, "sample_words", sample_words_and_grow_usage)
+
+    part_ranges = []
+    prior_word_refs = []
+    prev_words_released = []
+    real_sample_part = executor._sample_part
+
+    def spy_sample_part(start, stop, *args, **kwargs):
+        part_ranges.append((start, stop))
+        prev_words_released.append(all(ref() is None for ref in prior_word_refs))
+        words, deviation = real_sample_part(start, stop, *args, **kwargs)
+        prior_word_refs.append(weakref.ref(words))
+        return words, deviation
+
+    monkeypatch.setattr(executor, "_sample_part", spy_sample_part)
+
+    schedules = []
+    real_schedule = executor._schedule
+
+    def spy_schedule(*args, **kwargs):
+        choice = real_schedule(*args, **kwargs)
+        schedules.append(choice)
+        return choice
+
+    monkeypatch.setattr(executor, "_schedule", spy_schedule)
+
+    got = sampler.sample(shots, append_observables=True, bit_packed=bit_packed)
+    assert (part_ranges, prev_words_released, schedules) == (
+        [
+            (0, 2 * _BLOCK_SHOTS),
+            (2 * _BLOCK_SHOTS, 3 * _BLOCK_SHOTS),
+            (3 * _BLOCK_SHOTS, shots),
+        ],
+        [True, True, True],
+        [(32, 8), (8, 8), (1, 4)],
+    )
+    np.testing.assert_array_equal(got, expected)

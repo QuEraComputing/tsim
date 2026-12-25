@@ -837,8 +837,7 @@ class ShotSampler:
                 read_outputs(words, c, num_outputs, bit_packed=bit_packed)
                 for c in columns
             ], 0.0
-        budget = memory_budget()
-        part = self._part_shots(budget)
+        part = self._part_shots()
         constant = self._constant(flip)
         noise_seeds = self._channels.block_seeds(shots)
         seeds = self._next_seeds(self._seeds)
@@ -851,7 +850,7 @@ class ShotSampler:
 
         if shots <= part:
             words, deviation = self._sample_part(
-                0, shots, noise_seeds, seeds, plan, constant, batch_size, budget
+                0, shots, noise_seeds, seeds, plan, constant, batch_size
             )
             return read(words), deviation
         outputs = [
@@ -864,28 +863,34 @@ class ShotSampler:
         ]
         filled = 0
         deviation = 0.0
-        for start in range(0, shots, part):
+        start = 0
+        while start < shots:
+            if start > 0:
+                part = self._part_shots()
             stop = min(start + part, shots)
             words, part_deviation = self._sample_part(
-                start, stop, noise_seeds, seeds, plan, constant, batch_size, budget
+                start, stop, noise_seeds, seeds, plan, constant, batch_size
             )
             arrays = read(words)
+            del words
             count = len(arrays[0]) if arrays else stop - start
             for out, array in zip(outputs, arrays, strict=True):
                 out[filled : filled + count] = array
+                del array
+            del arrays
             filled += count
             # NOTE: written so that a NaN deviation sticks.
             if part_deviation > deviation or part_deviation != part_deviation:
                 deviation = part_deviation
+            start = stop
         return [out[:filled] for out in outputs], deviation
 
-    def _part_shots(self, budget: int | None = None) -> int:
+    def _part_shots(self) -> int:
         """Return the shots of a part: whole noise blocks whose words fit in memory.
 
         That is a quarter of the free memory: half of the sampling budget.
         """
-        effective_budget = memory_budget() if budget is None else budget
-        fits = effective_budget // (2 * 8 * max(1, self._layout.num_words))
+        fits = memory_budget() // (2 * 8 * max(1, self._layout.num_words))
         return _BLOCK_SHOTS * max(1, fits // _BLOCK_SHOTS)
 
     def _sample_part(
@@ -897,7 +902,6 @@ class ShotSampler:
         plan: ShotPlan,
         constant: np.ndarray,
         batch_size: int | None,
-        budget: int | None = None,
     ) -> tuple[np.ndarray, float]:
         """Return the shot words of a call's shots ``start … stop-1`` and their deviation.
 
@@ -919,10 +923,13 @@ class ShotSampler:
             # NOTE: direct outputs without constants are their noise bits.
             return words, 0.0
         threads = numba.get_num_threads()
-        chunk, workers = self._schedule(shots, batch_size, threads, budget)
+        chunk, workers = self._schedule(shots, batch_size, threads)
+        # NOTE: detach words from worker closures before returning so a preempted
+        # pool thread tearing down its work item cannot keep the part buffer alive.
+        batch_words = [words]
 
         def run(offset: int) -> tuple[list[tuple], int]:
-            rows = words[offset : offset + chunk]
+            rows = batch_words[0][offset : offset + chunk]
             alive = np.empty(len(rows), dtype=np.bool_)
             stats = self._run_chunk(
                 rows, alive, plan, constant, start + offset, seeds, threads
@@ -932,7 +939,10 @@ class ShotSampler:
             return stats, kept
 
         offsets = range(0, shots, chunk)
-        results = run_tasks(run, offsets, workers)
+        try:
+            results = run_tasks(run, offsets, workers)
+        finally:
+            batch_words.clear()
         deviation = self._record([stats for result, _ in results for stats in result])
         if not plan.rejected:
             return words, deviation
@@ -1036,11 +1046,7 @@ class ShotSampler:
         return stream.integers(0, 2**64, size=count, dtype=np.uint64)
 
     def _schedule(
-        self,
-        shots: int,
-        batch_size: int | None,
-        threads: int,
-        budget: int | None = None,
+        self, shots: int, batch_size: int | None, threads: int
     ) -> tuple[int, int]:
         """Return the shots of a chunk and how many chunks run at once.
 
@@ -1051,8 +1057,7 @@ class ShotSampler:
         as there are threads, if they fit in half of the free memory, and
         smaller ones, or fewer, if not.
         """
-        effective_budget = memory_budget() if budget is None else budget
-        fits = max(1, effective_budget // self.bytes_per_shot())
+        fits = max(1, memory_budget() // self.bytes_per_shot())
         # NOTE: the least size outweighs a chunk's fixed cost; a wide component's
         # shots do so sooner, so that its small calls still fill every thread.
         least = max(1, min(MIN_CHUNK_SHOTS, PARALLEL_WORK >> self._widest))
