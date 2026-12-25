@@ -1,7 +1,7 @@
 from test.helpers.statevector import (
     CIRCUITS,
     assert_distributions_close,
-    component_program,
+    component_lane_program,
     f_patterns,
     output_indices,
     plan_distribution,
@@ -78,7 +78,7 @@ def test_measurements_that_free_no_reused_axis_run_after_every_rotation():
 
 def _work_past_the_common_prefix(planned: Plan, layout: ComponentLayout) -> int:
     """Amplitudes that the actions past ``shared.common_prefix`` touch, coins aside."""
-    _, lanes = component_program(lower(planned, layout))
+    _, lanes = component_lane_program(lower(planned, layout))
     start, _ = shared.common_prefix(lanes)
     coin = (lanes.kind == MEASURE_DORMANT) & ~lanes.splits
     return sum(1 << int(e) for e in lanes.extent[start:][~coin[start:]])
