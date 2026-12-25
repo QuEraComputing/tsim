@@ -16,10 +16,13 @@ and the shot's index, so the samples depend on neither the chunks nor the thread
 
 from __future__ import annotations
 
+import os
+import stat
 import sys
 import threading
 from collections import deque
 from dataclasses import dataclass
+from pathlib import Path
 
 import numba
 import numpy as np
@@ -38,11 +41,381 @@ MAX_CHUNK_SHOTS = 2**16
 MIN_CHUNK_SHOTS = 2**8
 # NOTE: the most scratch memory a sampler keeps between calls.
 MAX_SCRATCH_BYTES = 2**24
+_PROC_CGROUP = Path("/proc/self/cgroup")
+_PROC_MOUNTINFO = Path("/proc/self/mountinfo")
+_CGROUP_ROOT = Path("/sys/fs/cgroup")
+# NOTE: unconstrained cgroup v1 limits report PAGE_COUNTER_MAX * PAGE_SIZE
+# (~8 EiB on 64-bit kernels); values at or above 1 EiB mean no cap is set.
+_CGROUP_V1_UNLIMITED = 1 << 60
+
+
+def _read_bytes(path: str) -> bytes | None:
+    """Return the raw bytes of a procfs or cgroupfs file, or ``None`` on error."""
+    try:
+        with open(path, "rb") as handle:
+            return handle.read()
+    except OSError:
+        return None
+
+
+def _is_dir(path: str) -> bool:
+    """Return whether ``path`` is an accessible directory."""
+    try:
+        return stat.S_ISDIR(os.stat(path).st_mode)
+    except OSError:
+        return False
+
+
+def _read_cgroup_int(path: str) -> int | None:
+    """Return the non-negative integer in ``path``, or ``None`` if absent or ``max``."""
+    raw = _read_bytes(path)
+    if raw is None:
+        return None
+    token = raw.strip()
+    if not token or token == b"max":
+        return None
+    try:
+        value = int(token)
+    except ValueError:
+        return None
+    return value if value >= 0 else None
+
+
+def _read_cgroup_stat_ints(path: str, keys: tuple[bytes, ...]) -> dict[bytes, int]:
+    """Return selected non-negative integer fields from a cgroup ``memory.stat`` file."""
+    raw = _read_bytes(path)
+    if raw is None:
+        return {}
+    found: dict[bytes, int] = {}
+    wanted = set(keys)
+    for line in raw.splitlines():
+        key, sep, rest = line.partition(b" ")
+        if sep and key in wanted:
+            try:
+                value = int(rest.strip())
+            except ValueError:
+                continue
+            if value >= 0:
+                found[key] = value
+            if len(found) == len(wanted):
+                break
+    return found
+
+
+def _unescape_mountinfo(token: bytes) -> str:
+    """Decode octal escapes in a ``/proc/self/mountinfo`` path token."""
+    text = token.decode("utf-8", errors="surrogateescape")
+    for esc, char in (
+        ("\\040", " "),
+        ("\\011", "\t"),
+        ("\\012", "\n"),
+        ("\\134", "\\"),
+    ):
+        if esc in text:
+            text = text.replace(esc, char)
+    return text
+
+
+@dataclass(frozen=True)
+class _MountEntry:
+    """Parsed record from ``/proc/self/mountinfo``."""
+
+    mnt_id: int
+    parent_id: int
+    mount_root: str
+    mount_point: str
+    fs_type: bytes
+    super_opts: bytes
+
+
+def _cgroup_mounts(
+    cgroup_root: str,
+) -> tuple[list[tuple[str, str]], list[tuple[str, str]], set[str], bool]:
+    """Return active ``(mount_root, mount_point)`` v2/v1 mounts, mount points, and availability."""
+    raw = _read_bytes(os.fspath(_PROC_MOUNTINFO))
+    if raw is None:
+        return [], [], set(), False
+    prefix = "/" if cgroup_root == "/" else f"{cgroup_root}/"
+    entries: list[_MountEntry] = []
+    for line in raw.splitlines():
+        left, sep, right = line.partition(b" - ")
+        if not sep:
+            continue
+        left_fields = left.split(b" ")
+        right_fields = right.split(b" ", 2)
+        if (
+            len(left_fields) < 5
+            or len(right_fields) < 3
+            or not left_fields[3]
+            or not left_fields[4]
+        ):
+            continue
+        try:
+            mnt_id = int(left_fields[0])
+            parent_id = int(left_fields[1])
+        except ValueError:
+            continue
+        mount_point = _unescape_mountinfo(left_fields[4]).rstrip("/") or "/"
+        is_related = (
+            mount_point == "/"
+            or mount_point == cgroup_root
+            or mount_point.startswith(prefix)
+            or cgroup_root.startswith(f"{mount_point}/")
+        )
+        if not is_related:
+            continue
+        mount_root = _unescape_mountinfo(left_fields[3])
+        entries.append(
+            _MountEntry(
+                mnt_id=mnt_id,
+                parent_id=parent_id,
+                mount_root=mount_root,
+                mount_point=mount_point,
+                fs_type=right_fields[0],
+                super_opts=right_fields[2],
+            )
+        )
+
+    all_ids = {entry.mnt_id for entry in entries}
+    children: dict[int, list[_MountEntry]] = {}
+    roots: list[_MountEntry] = []
+    for entry in entries:
+        if entry.parent_id == entry.mnt_id or entry.parent_id not in all_ids:
+            roots.append(entry)
+        else:
+            children.setdefault(entry.parent_id, []).append(entry)
+
+    v2_mounts: dict[str, tuple[str, str]] = {}
+    v1_mounts: dict[str, tuple[str, str]] = {}
+    active_mounts: set[str] = set()
+    visited_ids: set[int] = set()
+
+    def resolve_siblings(group: list[_MountEntry]) -> None:
+        by_mp: dict[str, _MountEntry] = {}
+        for entry in group:
+            if entry.mnt_id not in visited_ids:
+                by_mp[entry.mount_point] = entry
+        tops: list[_MountEntry] = []
+        for mp, entry in by_mp.items():
+            cur = entry
+            visited_ids.add(cur.mnt_id)
+            while True:
+                same_path = [
+                    child
+                    for child in children.get(cur.mnt_id, ())
+                    if child.mount_point == mp and child.mnt_id not in visited_ids
+                ]
+                if not same_path:
+                    break
+                cur = same_path[-1]
+                visited_ids.add(cur.mnt_id)
+            tops.append(cur)
+        visible_tops = [
+            cand
+            for cand in tops
+            if not any(
+                len(upper.mount_point) < len(cand.mount_point)
+                and (
+                    upper.mount_point == "/"
+                    or cand.mount_point.startswith(f"{upper.mount_point}/")
+                )
+                for upper in tops
+            )
+        ]
+        for top in visible_tops:
+            if top.mount_point == cgroup_root or top.mount_point.startswith(prefix):
+                active_mounts.add(top.mount_point)
+                if top.fs_type == b"cgroup2":
+                    v2_mounts[top.mount_point] = (top.mount_root, top.mount_point)
+                elif top.fs_type == b"cgroup" and b"memory" in top.super_opts.split(
+                    b","
+                ):
+                    v1_mounts[top.mount_point] = (top.mount_root, top.mount_point)
+            sub_children = [
+                child
+                for child in children.get(top.mnt_id, ())
+                if child.mount_point != top.mount_point
+                and child.mnt_id not in visited_ids
+            ]
+            if sub_children:
+                resolve_siblings(sub_children)
+
+    if roots:
+        resolve_siblings(roots)
+    return list(v2_mounts.values()), list(v1_mounts.values()), active_mounts, True
+
+
+def _is_overmounted_dir(
+    directory: str, mount_point: str, active_mounts: set[str]
+) -> bool:
+    """Return whether ``directory`` under ``mount_point`` is hidden by a deeper mount."""
+    return any(
+        len(other) > len(mount_point)
+        and (directory == other or directory.startswith(f"{other}/"))
+        for other in active_mounts
+    )
+
+
+def _cgroup_ancestors(
+    mount_root: str,
+    mount_point: str,
+    rel_path: str,
+) -> list[str] | None:
+    """Return cgroup directory paths from the resolved leaf up to ``mount_point``."""
+    rel_parts = [part for part in rel_path.strip("/").split("/") if part]
+    root_parts = [part for part in mount_root.strip("/").split("/") if part]
+    if "." in rel_parts or ".." in rel_parts or "." in root_parts or ".." in root_parts:
+        return None
+    if root_parts:
+        n = len(root_parts)
+        if rel_parts[:n] != root_parts:
+            return None
+        sub_parts = rel_parts[n:]
+    else:
+        sub_parts = rel_parts
+    base = "" if mount_point == "/" else mount_point
+    ancestors: list[str] = []
+    for depth in range(len(sub_parts), -1, -1):
+        suffix = "/".join(sub_parts[:depth])
+        ancestors.append(f"{base}/{suffix}" if suffix else (base or "/"))
+    return ancestors
+
+
+def _cgroup_memory_available() -> int | None:
+    """Return remaining memory allowed by Linux cgroup v1/v2 limits, or ``None``."""
+    if sys.platform != "linux":
+        return None
+    raw_cgroup = _read_bytes(os.fspath(_PROC_CGROUP))
+    if raw_cgroup is None:
+        return None
+
+    cgroup_root = os.fspath(_CGROUP_ROOT).rstrip("/") or "/"
+    base = "" if cgroup_root == "/" else cgroup_root
+    v2_mounts: list[tuple[str, str]] = []
+    v1_mounts: list[tuple[str, str]] = []
+    active_mounts: set[str] = set()
+    has_mountinfo = False
+    mounts_loaded = False
+
+    best: int | None = None
+    for raw_line in raw_cgroup.splitlines():
+        fields = raw_line.decode("utf-8", errors="replace").split(":", 2)
+        if len(fields) != 3:
+            continue
+        hierarchy_id, controllers, rel_path = fields
+        is_v2 = hierarchy_id == "0" and controllers == ""
+        is_v1_mem = not is_v2 and "memory" in controllers.split(",")
+        if not is_v2 and not is_v1_mem:
+            continue
+
+        stripped_rel = rel_path.strip("/")
+        if "." in stripped_rel.split("/") or ".." in stripped_rel.split("/"):
+            continue
+
+        if not mounts_loaded:
+            v2_mounts, v1_mounts, active_mounts, has_mountinfo = _cgroup_mounts(
+                cgroup_root
+            )
+            mounts_loaded = True
+
+        if is_v2:
+            mounted_chains = [
+                (mp, chain)
+                for mr, mp in v2_mounts
+                if (chain := _cgroup_ancestors(mr, mp, rel_path)) is not None
+            ]
+            if not mounted_chains and not has_mountinfo:
+                unified = f"{base}/unified"
+                fallback_point = (
+                    unified
+                    if _read_bytes(f"{base}/cgroup.controllers") is None
+                    and _read_bytes(f"{unified}/cgroup.controllers") is not None
+                    else cgroup_root
+                )
+                fallback_chain = _cgroup_ancestors("/", fallback_point, rel_path)
+                if fallback_chain is not None:
+                    mounted_chains = [(fallback_point, fallback_chain)]
+            for mp, ancestors in mounted_chains:
+                for directory in ancestors:
+                    if _is_overmounted_dir(directory, mp, active_mounts):
+                        continue
+                    limit = _read_cgroup_int(f"{directory}/memory.max")
+                    if limit is None:
+                        continue
+                    current = _read_cgroup_int(f"{directory}/memory.current") or 0
+                    # NOTE: credit only evictable inactive file cache (never "file",
+                    # which includes unreclaimable shmem/tmpfs).
+                    reclaimable = _read_cgroup_stat_ints(
+                        f"{directory}/memory.stat", (b"inactive_file",)
+                    ).get(b"inactive_file", 0)
+                    used = max(0, current - reclaimable)
+                    remaining = max(0, limit - used)
+                    best = remaining if best is None else min(best, remaining)
+        else:
+            mem_sub = f"{base}/memory"
+            mounted_chains = [
+                (mp, chain)
+                for mr, mp in v1_mounts
+                if (chain := _cgroup_ancestors(mr, mp, rel_path)) is not None
+            ]
+            if not mounted_chains and not has_mountinfo:
+                fallback_v1 = mem_sub if _is_dir(mem_sub) else cgroup_root
+                fallback_chain = _cgroup_ancestors("/", fallback_v1, rel_path)
+                if fallback_chain is not None:
+                    mounted_chains = [(fallback_v1, fallback_chain)]
+            for mp, ancestors in mounted_chains:
+                for idx, directory in enumerate(ancestors):
+                    if _is_overmounted_dir(directory, mp, active_mounts):
+                        continue
+                    use_hierarchy = _read_cgroup_int(
+                        f"{directory}/memory.use_hierarchy"
+                    )
+                    if idx > 0 and use_hierarchy == 0:
+                        break
+                    file_limit = _read_cgroup_int(f"{directory}/memory.limit_in_bytes")
+                    stat_vals = _read_cgroup_stat_ints(
+                        f"{directory}/memory.stat",
+                        (
+                            b"hierarchical_memory_limit",
+                            b"total_inactive_file",
+                            b"inactive_file",
+                        ),
+                    )
+                    candidates = [
+                        value
+                        for value in (
+                            file_limit,
+                            stat_vals.get(b"hierarchical_memory_limit"),
+                        )
+                        if value is not None and value < _CGROUP_V1_UNLIMITED
+                    ]
+                    if candidates:
+                        current = (
+                            _read_cgroup_int(f"{directory}/memory.usage_in_bytes") or 0
+                        )
+                        total_inactive = stat_vals.get(b"total_inactive_file")
+                        reclaimable = (
+                            total_inactive
+                            if use_hierarchy != 0
+                            and total_inactive is not None
+                            and total_inactive <= current
+                            else stat_vals.get(b"inactive_file", 0)
+                        )
+                        used = max(0, current - reclaimable)
+                        remaining = max(0, min(candidates) - used)
+                        best = remaining if best is None else min(best, remaining)
+                    if use_hierarchy == 0:
+                        break
+    return best
 
 
 def memory_budget() -> int:
-    """Return the memory sampling may use: half of the free memory."""
-    return psutil.virtual_memory().available // 2
+    """Return the memory sampling may use: half of the free host or cgroup memory."""
+    available = psutil.virtual_memory().available
+    cgroup_available = _cgroup_memory_available()
+    if cgroup_available is not None:
+        available = min(available, cgroup_available)
+    return available // 2
 
 
 @dataclass(frozen=True, eq=False)
@@ -456,7 +829,7 @@ class ShotSampler:
 
         """
         plan = self.plan(mask)
-        num_outputs, part = self._layout.num_outputs, self._part_shots()
+        num_outputs = self._layout.num_outputs
         if shots == 0:
             # NOTE: an empty call draws no seeds, so it leaves the next samples alone.
             words = np.empty((0, self._layout.num_words), dtype=np.uint64)
@@ -464,6 +837,7 @@ class ShotSampler:
                 read_outputs(words, c, num_outputs, bit_packed=bit_packed)
                 for c in columns
             ], 0.0
+        part = self._part_shots()
         constant = self._constant(flip)
         noise_seeds = self._channels.block_seeds(shots)
         seeds = self._next_seeds(self._seeds)
@@ -489,19 +863,26 @@ class ShotSampler:
         ]
         filled = 0
         deviation = 0.0
-        for start in range(0, shots, part):
+        start = 0
+        while start < shots:
+            if start > 0:
+                part = self._part_shots()
             stop = min(start + part, shots)
             words, part_deviation = self._sample_part(
                 start, stop, noise_seeds, seeds, plan, constant, batch_size
             )
             arrays = read(words)
+            del words
             count = len(arrays[0]) if arrays else stop - start
             for out, array in zip(outputs, arrays, strict=True):
                 out[filled : filled + count] = array
+                del array
+            del arrays
             filled += count
             # NOTE: written so that a NaN deviation sticks.
             if part_deviation > deviation or part_deviation != part_deviation:
                 deviation = part_deviation
+            start = stop
         return [out[:filled] for out in outputs], deviation
 
     def _part_shots(self) -> int:
@@ -543,9 +924,12 @@ class ShotSampler:
             return words, 0.0
         threads = numba.get_num_threads()
         chunk, workers = self._schedule(shots, batch_size, threads)
+        # NOTE: detach words from worker closures before returning so a preempted
+        # pool thread tearing down its work item cannot keep the part buffer alive.
+        batch_words = [words]
 
         def run(offset: int) -> tuple[list[tuple], int]:
-            rows = words[offset : offset + chunk]
+            rows = batch_words[0][offset : offset + chunk]
             alive = np.empty(len(rows), dtype=np.bool_)
             stats = self._run_chunk(
                 rows, alive, plan, constant, start + offset, seeds, threads
@@ -555,7 +939,10 @@ class ShotSampler:
             return stats, kept
 
         offsets = range(0, shots, chunk)
-        results = run_tasks(run, offsets, workers)
+        try:
+            results = run_tasks(run, offsets, workers)
+        finally:
+            batch_words.clear()
         deviation = self._record([stats for result, _ in results for stats in result])
         if not plan.rejected:
             return words, deviation

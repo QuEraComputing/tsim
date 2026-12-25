@@ -329,12 +329,13 @@ Tsim results:
   measurements on the same qubits: `k` repeats of `R_X(a) 0; MYY 0 1; R_Z(a) 1; MX 1` give
   width `k`. If the width grows linearly with the number of rounds, this is the cause; report it
   rather than trying to work around it.
-- **Memory sizing ignores container limits.** On the CPU the default batch size is chosen from
-  the machine's free memory, not from a container or cgroup memory limit, so inside a
-  memory-capped job pass an explicit `batch_size` (for example 2^16) to stay within the cap. On
-  an Apple GPU leave `batch_size` unset (see "Sampling options"): a GPU call needs about 300 MB
-  beyond the rows it returns, and Tsim keeps up to 1 GB of freed rows for reuse, so ask for
-  fewer shots per call to use less memory.
+- **Container memory limits outside CPU `active_statevector`.** On Linux, the default CPU
+  `active_statevector` sampler caps its memory budget by any active cgroup v1 or v2 memory
+  limit as well as the host's free memory. The stabilizer-rank strategies (`cat5`, `bss`,
+  `cutting`) still size batches from the host's free memory, so pass an explicit `batch_size`
+  inside a memory-capped job when using them. On an Apple GPU leave `batch_size` unset (see
+  "Sampling options"): a GPU call needs about 300 MB beyond the rows it returns, and Tsim keeps
+  up to 1 GB of freed rows for reuse, so ask for fewer shots per call to use less memory.
 - **`str(circuit)` rounds noise probabilities** to 6 significant digits, as Stim does; rotation
   angles keep full precision. Keep the original file when exact noise strengths matter.
 - **`CCZ`, `CCX`, `CS` and `CS_DAG` are stored as their T-gate decompositions**, so `str(c)`
@@ -348,7 +349,7 @@ Tsim results:
 | Message | Fix |
 |---|---|
 | `strategy='active_statevector' needs N active qubits ... more than 30` | Width too large; see "Which circuits Tsim can simulate" |
-| `... bytes per shot ... more than half of the available memory` | Width too large for this machine's RAM |
+| `... bytes per shot ... more than half of the available memory` | Width too large for this machine's RAM or Linux cgroup memory limit |
 | `non-deterministic observables` or `The number of observables changed` (from `detector_error_model`) | An observable is random without noise; no flag fixes this. Make it deterministic (for a magic state, see the fidelity measurement in qec-experiments.md) |
 | `non-deterministic detectors` (from `detector_error_model(decompose_errors=True)`) | Pass `allow_gauge_detectors=True` as well |
 | `Malformed parametric tag` | Angles are in units of π: write `R_X(0.25) 0` or `I[R_X(0.25)] 0` |

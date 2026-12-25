@@ -1,4 +1,5 @@
 import sys
+import weakref
 from test.helpers.statevector import CIRCUITS, shot_sampler
 
 import numpy as np
@@ -347,3 +348,480 @@ def test_a_sampler_pickles_after_a_screened_call():
     expected = sampler.sample(500, postselection_mask=mask)
     assert 0 < len(expected) < 500
     np.testing.assert_array_equal(copy.sample(500, postselection_mask=mask), expected)
+
+
+def _mountinfo_escape(path) -> str:
+    text = str(path)
+    for char, esc in (
+        ("\\", "\\134"),
+        (" ", "\\040"),
+        ("\t", "\\011"),
+        ("\n", "\\012"),
+    ):
+        text = text.replace(char, esc)
+    return text
+
+
+def _configure_fake_cgroup(
+    monkeypatch,
+    tmp_path,
+    proc_lines: str,
+    host_available: int,
+    mountinfo_lines: str | None = None,
+):
+    from types import SimpleNamespace
+
+    proc_cgroup = tmp_path / "proc_self_cgroup"
+    proc_mountinfo = tmp_path / "proc_self_mountinfo"
+    cgroup_root = tmp_path / "sys_fs_cgroup"
+    proc_cgroup.write_text(proc_lines, encoding="utf-8")
+    if mountinfo_lines is not None:
+        proc_mountinfo.write_text(mountinfo_lines, encoding="utf-8")
+    elif proc_mountinfo.exists():
+        proc_mountinfo.unlink()
+    cgroup_root.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(shots_module.sys, "platform", "linux")
+    monkeypatch.setattr(
+        shots_module.psutil,
+        "virtual_memory",
+        lambda: SimpleNamespace(available=host_available),
+    )
+    monkeypatch.setattr(shots_module, "_PROC_CGROUP", proc_cgroup, raising=False)
+    monkeypatch.setattr(shots_module, "_PROC_MOUNTINFO", proc_mountinfo, raising=False)
+    monkeypatch.setattr(shots_module, "_CGROUP_ROOT", cgroup_root, raising=False)
+    return cgroup_root
+
+
+def test_memory_budget_respects_cgroup_v2_leaf_and_ancestor_limits(
+    monkeypatch, tmp_path
+):
+    host_avail = 64 * 2**30
+    root = _configure_fake_cgroup(
+        monkeypatch,
+        tmp_path,
+        "0::/user.slice/user-1000.slice/job.scope\n",
+        host_avail,
+    )
+    parent = root / "user.slice" / "user-1000.slice"
+    leaf = parent / "job.scope"
+    leaf.mkdir(parents=True)
+
+    # Ancestor sets a 2 GiB cap (512 MiB used -> 1.5 GiB left), leaf is "max".
+    (root / "cgroup.controllers").write_text("cpu memory\n", encoding="utf-8")
+    (parent / "memory.max").write_text(f"{2 * 2**30}\n", encoding="utf-8")
+    (parent / "memory.current").write_text(f"{512 * 2**20}\n", encoding="utf-8")
+    (leaf / "memory.max").write_text("max\n", encoding="utf-8")
+    (leaf / "memory.current").write_text(f"{128 * 2**20}\n", encoding="utf-8")
+    assert shots_module.memory_budget() == (2 * 2**30 - 512 * 2**20) // 2
+
+    # Tighter leaf cap (600 MiB max, 88 MiB used -> 512 MiB left -> 256 MiB budget) wins.
+    (leaf / "memory.max").write_text(f"{600 * 2**20}\n", encoding="utf-8")
+    (leaf / "memory.current").write_text(f"{88 * 2**20}\n", encoding="utf-8")
+    assert shots_module.memory_budget() == 256 * 2**20
+
+    # Host free memory still bounds the budget when tighter than the cgroup headroom.
+    _configure_fake_cgroup(
+        monkeypatch,
+        tmp_path,
+        "0::/user.slice/user-1000.slice/job.scope\n",
+        200 * 2**20,
+    )
+    assert shots_module.memory_budget() == 100 * 2**20
+
+    # Usage at or above memory.max clamps remaining budget to 0 rather than negative.
+    _configure_fake_cgroup(
+        monkeypatch,
+        tmp_path,
+        "0::/user.slice/user-1000.slice/job.scope\n",
+        host_avail,
+    )
+    (leaf / "memory.current").write_text(f"{700 * 2**20}\n", encoding="utf-8")
+    assert shots_module.memory_budget() == 0
+
+
+def test_memory_budget_credits_reclaimable_cgroup_inactive_file_cache(
+    monkeypatch, tmp_path
+):
+    host_avail = 64 * 2**30
+    v2_dir = tmp_path / "v2"
+    v2_dir.mkdir()
+    root = _configure_fake_cgroup(monkeypatch, v2_dir, "0::/\n", host_avail)
+    (root / "memory.max").write_text(f"{512 * 2**20}\n", encoding="utf-8")
+    (root / "memory.current").write_text(f"{512 * 2**20}\n", encoding="utf-8")
+    # Only inactive_file is credited; shmem/active_file inside "file" are not.
+    (root / "memory.stat").write_text(
+        f"anon {128 * 2**20}\n"
+        f"file {384 * 2**20}\n"
+        f"shmem {64 * 2**20}\n"
+        f"inactive_file {320 * 2**20}\n",
+        encoding="utf-8",
+    )
+    assert shots_module.memory_budget() == (320 * 2**20) // 2
+
+    # Pure anonymous usage with zero inactive_file still yields 0 budget.
+    (root / "memory.stat").write_text(
+        f"anon {512 * 2**20}\nfile 0\ninactive_file 0\n",
+        encoding="utf-8",
+    )
+    assert shots_module.memory_budget() == 0
+
+    # Cgroup v1 credits total_inactive_file (falling back to inactive_file if > usage).
+    v1_dir = tmp_path / "v1"
+    v1_dir.mkdir()
+    v1_root = _configure_fake_cgroup(monkeypatch, v1_dir, "6:memory:/job\n", host_avail)
+    mem_dir = v1_root / "memory" / "job"
+    mem_dir.mkdir(parents=True)
+    (mem_dir / "memory.limit_in_bytes").write_text(f"{512 * 2**20}\n", encoding="utf-8")
+    (mem_dir / "memory.usage_in_bytes").write_text(f"{500 * 2**20}\n", encoding="utf-8")
+    (mem_dir / "memory.stat").write_text(
+        f"cache {380 * 2**20}\n"
+        f"inactive_file {200 * 2**20}\n"
+        f"total_inactive_file {300 * 2**20}\n",
+        encoding="utf-8",
+    )
+    assert shots_module.memory_budget() == ((512 - (500 - 300)) * 2**20) // 2
+
+    # If total_inactive_file exceeds local usage, fall back to local inactive_file.
+    (mem_dir / "memory.stat").write_text(
+        f"cache {380 * 2**20}\n"
+        f"inactive_file {200 * 2**20}\n"
+        f"total_inactive_file {600 * 2**20}\n",
+        encoding="utf-8",
+    )
+    assert shots_module.memory_budget() == ((512 - (500 - 200)) * 2**20) // 2
+
+    # When memory.use_hierarchy is 0, credit only local inactive_file and ignore
+    # non-hierarchical parent limits.
+    parent_v1 = v1_root / "memory"
+    (parent_v1 / "memory.use_hierarchy").write_text("0\n", encoding="utf-8")
+    (parent_v1 / "memory.limit_in_bytes").write_text(
+        f"{256 * 2**20}\n", encoding="utf-8"
+    )
+    (mem_dir / "memory.use_hierarchy").write_text("0\n", encoding="utf-8")
+    (mem_dir / "memory.stat").write_text(
+        f"cache {380 * 2**20}\n"
+        f"inactive_file 0\n"
+        f"total_inactive_file {300 * 2**20}\n",
+        encoding="utf-8",
+    )
+    assert shots_module.memory_budget() == ((512 - 500) * 2**20) // 2
+
+
+def test_memory_budget_respects_cgroup_v2_container_root_and_bind_mount(
+    monkeypatch, tmp_path
+):
+    # Namespaced container root (0::/), mountinfo bind-mounted container root, and
+    # mountinfo-absent ancestor-walk fallback.
+    cases = (
+        ("ns", "0::/\n", "/"),
+        ("bind", "0::/docker/0123456789abcdef\n", "/docker/0123456789abcdef"),
+        ("no_mountinfo", "0::/docker/0123456789abcdef\n", None),
+    )
+    for name, proc_line, mount_root in cases:
+        sub = tmp_path / name
+        sub.mkdir()
+        cg_root = sub / "sys_fs_cgroup"
+        escaped = _mountinfo_escape(cg_root)
+        mountinfo = (
+            f"29 28 0:27 {mount_root} {escaped} rw - cgroup2  rw\n"
+            if mount_root is not None
+            else None
+        )
+        root = _configure_fake_cgroup(
+            monkeypatch, sub, proc_line, 64 * 2**30, mountinfo_lines=mountinfo
+        )
+        (root / "memory.max").write_text(f"{1024 * 2**20}\n", encoding="utf-8")
+        (root / "memory.current").write_text(f"{256 * 2**20}\n", encoding="utf-8")
+        assert shots_module.memory_budget() == (768 * 2**20) // 2
+
+
+def test_memory_budget_resolves_mountinfo_subcgroups_and_comounted_v1(
+    monkeypatch, tmp_path
+):
+    host_avail = 64 * 2**30
+    # 1. --cgroupns=host container bind-mounted at /sys/fs/cgroup (path with space to
+    # exercise octal unescaping and out-of-line-order move_mount parent_id stacking),
+    # plus a chronological child sub-mount mounted after it.
+    v2_sub = tmp_path / "mount v2"
+    v2_sub.mkdir()
+    v2_root = v2_sub / "sys_fs_cgroup"
+    escaped_v2 = _mountinfo_escape(v2_root)
+    v2_mountinfo = (
+        f"20 29 0:27 /docker/012345 {escaped_v2} rw,nosuid - cgroup2  rw\n"
+        f"29 28 0:27 / {escaped_v2} rw,nosuid - cgroup2 cgroup2 rw\n"
+        f"30 20 0:27 /other/sandbox {escaped_v2}/sandbox rw - cgroup2 cgroup2 rw\n"
+    )
+    _configure_fake_cgroup(
+        monkeypatch,
+        v2_sub,
+        "0::/docker/012345/job.scope\n",
+        host_avail,
+        mountinfo_lines=v2_mountinfo,
+    )
+    sandbox = v2_root / "sandbox"
+    sandbox.mkdir(parents=True)
+    (sandbox / "memory.max").write_text(f"{64 * 2**20}\n", encoding="utf-8")
+    (v2_root / "memory.max").write_text("max\n", encoding="utf-8")
+    scope = v2_root / "job.scope"
+    scope.mkdir(parents=True)
+    (scope / "memory.max").write_text(f"{512 * 2**20}\n", encoding="utf-8")
+    (scope / "memory.current").write_text(f"{128 * 2**20}\n", encoding="utf-8")
+    assert shots_module.memory_budget() == ((512 - 128) * 2**20) // 2
+
+    # Caller under /docker/012345/sandbox/inner skips the foreign overmount at /sandbox.
+    _configure_fake_cgroup(
+        monkeypatch,
+        v2_sub,
+        "0::/docker/012345/sandbox/inner\n",
+        host_avail,
+        mountinfo_lines=v2_mountinfo,
+    )
+    assert shots_module.memory_budget() == host_avail // 2
+
+    # Overmounting cgroup_root with tmpfs must not fall back to shadowed files.
+    _configure_fake_cgroup(
+        monkeypatch,
+        v2_sub,
+        "0::/docker/012345/job.scope\n",
+        host_avail,
+        mountinfo_lines=(v2_mountinfo + f"40 20 0:55 / {escaped_v2} rw - tmpfs  rw\n"),
+    )
+    assert shots_module.memory_budget() == host_avail // 2
+
+    # Descendant name collision (/sandbox bind-mounted at root with child /sandbox/sandbox)
+    # must not cap a parent caller in 0::/sandbox or 0::/ by its child's limit.
+    shadow_sub = tmp_path / "bind_shadow"
+    shadow_sub.mkdir()
+    shadow_root = shadow_sub / "sys_fs_cgroup"
+    escaped_shadow = _mountinfo_escape(shadow_root)
+    shadow_mountinfo = f"30 28 0:27 /sandbox {escaped_shadow} rw - cgroup2 cgroup2 rw\n"
+    _configure_fake_cgroup(
+        monkeypatch,
+        shadow_sub,
+        "0::/sandbox\n",
+        host_avail,
+        mountinfo_lines=shadow_mountinfo,
+    )
+    (shadow_root / "cgroup.controllers").write_text("cpu memory\n", encoding="utf-8")
+    (shadow_root / "memory.max").write_text("max\n", encoding="utf-8")
+    (shadow_root / "sandbox").mkdir()
+    (shadow_root / "sandbox" / "memory.max").write_text(
+        f"{64 * 2**20}\n", encoding="utf-8"
+    )
+    assert shots_module.memory_budget() == host_avail // 2
+
+    (shadow_root / "memory.max").write_text(f"{64 * 2**20}\n", encoding="utf-8")
+    _configure_fake_cgroup(
+        monkeypatch,
+        shadow_sub,
+        "0::/\n",
+        host_avail,
+        mountinfo_lines=shadow_mountinfo,
+    )
+    assert shots_module.memory_budget() == host_avail // 2
+
+    # Disjoint child/sibling sandbox sub-mount must not cap an outside caller.
+    disjoint_sub = tmp_path / "disjoint_v2"
+    disjoint_sub.mkdir()
+    disjoint_root = disjoint_sub / "sys_fs_cgroup"
+    escaped_disjoint = _mountinfo_escape(disjoint_root)
+    _configure_fake_cgroup(
+        monkeypatch,
+        disjoint_sub,
+        "0::/docker/012345/worker\n",
+        host_avail,
+        mountinfo_lines=(
+            f"30 29 0:27 /docker/012345/sandbox {escaped_disjoint}/sandbox rw"
+            " - cgroup2 cgroup2 rw\n"
+        ),
+    )
+    foreign = disjoint_root / "sandbox"
+    foreign.mkdir(parents=True)
+    (foreign / "memory.max").write_text(f"{64 * 2**20}\n", encoding="utf-8")
+    assert shots_module.memory_budget() == host_avail // 2
+
+    # 2. Co-mounted and stacked-overmounted cgroup v1 hierarchies without /memory symlink.
+    v1_sub = tmp_path / "mount_v1"
+    v1_sub.mkdir()
+    v1_root = v1_sub / "sys_fs_cgroup"
+    escaped_v1 = _mountinfo_escape(v1_root)
+    v1_mountinfo = (
+        f"31 29 0:28 / {escaped_v1}/cpu,memory rw - cgroup  rw,cpu,memory\n"
+        f"32 31 0:28 /docker/012345 {escaped_v1}/cpu,memory rw - cgroup  rw,cpu,memory\n"
+    )
+    _configure_fake_cgroup(
+        monkeypatch,
+        v1_sub,
+        "6:cpu,memory:/docker/012345/slurm/job_7\n",
+        host_avail,
+        mountinfo_lines=v1_mountinfo,
+    )
+    job_dir = v1_root / "cpu,memory" / "slurm" / "job_7"
+    job_dir.mkdir(parents=True)
+    (job_dir / "memory.limit_in_bytes").write_text(f"{640 * 2**20}\n", encoding="utf-8")
+    (job_dir / "memory.usage_in_bytes").write_text(f"{140 * 2**20}\n", encoding="utf-8")
+    assert shots_module.memory_budget() == ((640 - 140) * 2**20) // 2
+
+
+def test_memory_budget_respects_cgroup_v1_limits_and_ignores_unlimited(
+    monkeypatch, tmp_path
+):
+    host_avail = 32 * 2**30
+    root = _configure_fake_cgroup(
+        monkeypatch,
+        tmp_path,
+        "11:pids:/slurm/job_7\n6:cpu,memory:/slurm/job_7\n",
+        host_avail,
+    )
+    mem_dir = root / "memory" / "slurm" / "job_7"
+    mem_dir.mkdir(parents=True)
+
+    # Unlimited v1 sentinel (~8 EiB) leaves host available memory unchanged.
+    (mem_dir / "memory.limit_in_bytes").write_text(
+        "9223372036854771712\n", encoding="utf-8"
+    )
+    (mem_dir / "memory.usage_in_bytes").write_text(f"{128 * 2**20}\n", encoding="utf-8")
+    assert shots_module.memory_budget() == host_avail // 2
+
+    # Parent limit surfaced via memory.stat hierarchical_memory_limit caps the budget.
+    (mem_dir / "memory.stat").write_text(
+        f"cache 0\nhierarchical_memory_limit {1024 * 2**20}\n", encoding="utf-8"
+    )
+    assert shots_module.memory_budget() == ((1024 - 128) * 2**20) // 2
+
+    # Explicit leaf memory.limit_in_bytes tighter than hierarchical_memory_limit wins.
+    (mem_dir / "memory.limit_in_bytes").write_text(f"{512 * 2**20}\n", encoding="utf-8")
+    assert shots_module.memory_budget() == ((512 - 128) * 2**20) // 2
+
+
+def test_memory_budget_falls_back_when_cgroup_files_absent_or_unsafe(
+    monkeypatch, tmp_path
+):
+    host_avail = 16 * 2**30
+    _configure_fake_cgroup(monkeypatch, tmp_path, "0::/../../etc\n", host_avail)
+    assert shots_module.memory_budget() == host_avail // 2
+
+    # Non-UTF-8 bytes in procfs and PermissionError in sandboxed cgroupfs fall back cleanly.
+    bad_proc = tmp_path / "bad_proc_cgroup"
+    bad_proc.write_bytes(b"\xff\xfe0::/\n")
+    monkeypatch.setattr(shots_module, "_PROC_CGROUP", bad_proc, raising=False)
+    assert shots_module.memory_budget() == host_avail // 2
+
+    _configure_fake_cgroup(monkeypatch, tmp_path, "0::/job.scope\n", host_avail)
+    real_open = open
+
+    def deny_cgroup_open(file, *args, **kwargs):
+        if "sys_fs_cgroup" in str(file):
+            raise PermissionError("sandbox denied cgroupfs")
+        return real_open(file, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.open", deny_cgroup_open)
+    assert shots_module.memory_budget() == host_avail // 2
+    monkeypatch.undo()
+
+    # Non-Linux platforms short-circuit without reading procfs.
+    root = _configure_fake_cgroup(monkeypatch, tmp_path, "0::/\n", host_avail)
+    (root / "memory.max").write_text(f"{64 * 2**20}\n", encoding="utf-8")
+    monkeypatch.setattr(shots_module.sys, "platform", "win32")
+    assert shots_module.memory_budget() == host_avail // 2
+
+
+def test_shot_sampler_enforces_cgroup_cap_for_compilation_and_scheduling(
+    monkeypatch, tmp_path
+):
+    circuit = Circuit(TWO_T_COMPONENTS)
+    root = _configure_fake_cgroup(monkeypatch, tmp_path, "0::/\n", 64 * 2**30)
+    (root / "memory.max").write_text("max\n", encoding="utf-8")
+    (root / "memory.current").write_text("0\n", encoding="utf-8")
+
+    uncapped = circuit.compile_detector_sampler(seed=1)
+    baseline = shot_sampler(uncapped)
+    assert baseline._schedule(64, None, 10) == (256, 1)
+    per_shot = baseline.bytes_per_shot()
+
+    # Budget = (2 * per_shot - 2) // 2 == per_shot - 1 -> rejected before OOM.
+    (root / "memory.max").write_text(f"{2 * per_shot - 2}\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="more than half of the available memory"):
+        circuit.compile_detector_sampler(seed=1)
+
+    # Budget = (8 * per_shot) // 2 == 4 * per_shot -> 4 concurrent shots (1 per worker across 4 workers), not (256, 1).
+    (root / "memory.max").write_text(f"{8 * per_shot}\n", encoding="utf-8")
+    capped = circuit.compile_detector_sampler(seed=1)
+    capped_sampler = shot_sampler(capped)
+    assert capped_sampler._schedule(64, None, 10) == (1, 4)
+    np.testing.assert_array_equal(capped.sample(64), uncapped.sample(64))
+
+
+@pytest.mark.parametrize("bit_packed", [False, True])
+def test_multipart_sample_refreshes_memory_budget_before_scheduling_each_part(
+    monkeypatch, tmp_path, bit_packed
+):
+    circuit = Circuit(TWO_T_COMPONENTS)
+    shots = 3 * _BLOCK_SHOTS + 64
+    expected = circuit.compile_detector_sampler(seed=11).sample(
+        shots, append_observables=True, bit_packed=bit_packed
+    )
+
+    root = _configure_fake_cgroup(monkeypatch, tmp_path, "0::/\n", 64 * 2**30)
+    (root / "memory.max").write_text("max\n", encoding="utf-8")
+    (root / "memory.current").write_text("0\n", encoding="utf-8")
+    sampler = circuit.compile_detector_sampler(seed=11)
+    executor = shot_sampler(sampler)
+    per_shot = executor.bytes_per_shot()
+
+    # Initial budget fits 2 * _BLOCK_SHOTS words (part = 2 * _BLOCK_SHOTS < shots).
+    word_step = 2 * 8 * executor.layout.num_words
+    limit = 2 * word_step * (3 * _BLOCK_SHOTS - 1)
+    assert limit > 2 * 256 * per_shot
+    assert (256 * per_shot) // word_step < 2 * _BLOCK_SHOTS
+    (root / "memory.max").write_text(f"{limit}\n", encoding="utf-8")
+    monkeypatch.setattr(shots_module.numba, "get_num_threads", lambda: 8)
+
+    part_budgets = iter((256 * per_shot, 64 * per_shot, 4 * per_shot))
+    real_sample_words = executor._channels.sample_words
+
+    def sample_words_and_grow_usage(*args, **kwargs):
+        result = real_sample_words(*args, **kwargs)
+        next_budget = next(part_budgets)
+        (root / "memory.current").write_text(
+            f"{limit - 2 * next_budget}\n", encoding="utf-8"
+        )
+        return result
+
+    monkeypatch.setattr(executor._channels, "sample_words", sample_words_and_grow_usage)
+
+    part_ranges = []
+    prior_word_refs = []
+    prev_words_released = []
+    real_sample_part = executor._sample_part
+
+    def spy_sample_part(start, stop, *args, **kwargs):
+        part_ranges.append((start, stop))
+        prev_words_released.append(all(ref() is None for ref in prior_word_refs))
+        words, deviation = real_sample_part(start, stop, *args, **kwargs)
+        prior_word_refs.append(weakref.ref(words))
+        return words, deviation
+
+    monkeypatch.setattr(executor, "_sample_part", spy_sample_part)
+
+    schedules = []
+    real_schedule = executor._schedule
+
+    def spy_schedule(*args, **kwargs):
+        choice = real_schedule(*args, **kwargs)
+        schedules.append(choice)
+        return choice
+
+    monkeypatch.setattr(executor, "_schedule", spy_schedule)
+
+    got = sampler.sample(shots, append_observables=True, bit_packed=bit_packed)
+    assert (part_ranges, prev_words_released, schedules) == (
+        [
+            (0, 2 * _BLOCK_SHOTS),
+            (2 * _BLOCK_SHOTS, 3 * _BLOCK_SHOTS),
+            (3 * _BLOCK_SHOTS, shots),
+        ],
+        [True, True, True],
+        [(32, 8), (8, 8), (1, 4)],
+    )
+    np.testing.assert_array_equal(got, expected)
