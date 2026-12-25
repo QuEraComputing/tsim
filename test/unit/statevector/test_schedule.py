@@ -13,6 +13,7 @@ from tsim.statevector.schedule import (
     StabilizerGroup,
     _ancestors,
     anticommutation,
+    precedence,
     schedule,
 )
 
@@ -140,6 +141,16 @@ def test_schedules_preserve_the_distribution(defer):
             assert_distributions_close(
                 ops_distribution(reordered, f), ops_distribution(ops, f)
             )
+
+
+def test_schedules_that_share_a_precedence_match_their_own():
+    for ops in component_ops():
+        shared = precedence(ops)
+        for defer in (False, True):
+            got = schedule(ops, defer=defer, precedences=shared)
+            expected = schedule(ops, defer=defer)
+            assert got.order.tolist() == expected.order.tolist()
+            assert got.width == expected.width
 
 
 @pytest.mark.parametrize("defer", [False, True])
