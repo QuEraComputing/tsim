@@ -4,20 +4,31 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass
+from functools import cached_property
 from itertools import combinations
 from typing import NamedTuple
 
 import numba
 import numpy as np
+from numba import types
+from numba.extending import intrinsic
 
-from tsim.utils.kernels import jit, kernel
+from tsim.utils.kernels import jit, kernel, lower_to
 from tsim.utils.linalg import SparseGF2Matrix
-from tsim.utils.rng import next_skip, next_uniform
+from tsim.utils.rng import GOLDEN, fill_log1m, splitmix64
 
 # NOTE: shots are sampled in blocks of this many rows, in parallel, each block
-# from its own random stream; a block's rows stay in cache while every channel
-# visits them.
+# from its own seed; a block's rows stay in cache while every channel visits
+# them.
 _BLOCK_SHOTS = 4096
+# NOTE: the logarithms behind the geometric skips are drawn this many at a
+# time, in a loop that vectorizes.
+_DRAWS = 256
+# NOTE: flips within this many words of a row are applied as a dense row of
+# masks, in a loop that vectorizes.
+_DENSE_WORDS = 8
+# NOTE: XOR-ed into a block's seed for the stream of its faults' outcomes.
+_OUTCOME_SALT = np.uint64(0xD1B54A32D192ED03)
 
 
 @dataclass
@@ -666,8 +677,8 @@ class ChannelSampler:
 
         Uses geometric-skip sampling, optimized for low-noise regimes where
         P(non-identity) << 1 per channel. Blocks of shots are sampled in
-        parallel, each from its own random stream, so the samples depend on the
-        seed and ``num_samples`` but not on the number of threads.
+        parallel, each from its own seed, so the samples depend on the seed and
+        ``num_samples`` but not on the number of threads.
 
         Args:
             num_samples: Number of samples to draw.
@@ -743,16 +754,11 @@ class ChannelSampler:
                 f"{num_samples} samples need {num_blocks} block seeds, "
                 f"got {len(seeds)}"
             )
-        t = self._tables
         _sample_blocks(
-            num_samples * len(t.p_fire),
+            num_samples * len(self._tables.p_fire),
             out,
             seeds,
-            t.p_fire,
-            t.outcome_start,
-            t.alias_prob,
-            t.alias_index,
-            *flips,
+            *self._kernel_tables(flips),
         )
 
     def sample_screened_words(
@@ -778,18 +784,13 @@ class ChannelSampler:
             )
         if not (len(constant) == len(screen) == out.shape[1]):
             raise ValueError("constant and screen must cover every word of a row")
-        t = self._tables
         keep = np.empty(num_samples, dtype=np.bool_)
         kept = np.empty(num_blocks, dtype=np.int64)
         _sample_screened_blocks(
-            num_samples * len(t.p_fire),
+            num_samples * len(self._tables.p_fire),
             out,
             seeds,
-            t.p_fire,
-            t.outcome_start,
-            t.alias_prob,
-            t.alias_index,
-            *flips,
+            *self._kernel_tables(flips),
             constant,
             screen,
             keep,
@@ -797,8 +798,22 @@ class ChannelSampler:
         )
         return keep, kept
 
+    def _kernel_tables(self, flips: WordTables) -> tuple:
+        """Return the arguments of ``_sample_block`` after the rows and the seed."""
+        t = self._tables
+        return (
+            t.group_start,
+            t.group_channel,
+            t.group_scale,
+            t.outcome_start,
+            t.alias_prob,
+            t.alias_index,
+            *flips.padded,
+        )
 
-class WordTables(NamedTuple):
+
+@dataclass(frozen=True, eq=False)
+class WordTables:
     """The words each fault outcome XORs into a row.
 
     Outcome ``k`` XORs ``mask[j]`` into word ``word[j]`` of its row, for ``j`` in
@@ -808,6 +823,11 @@ class WordTables(NamedTuple):
     start: np.ndarray
     word: np.ndarray
     mask: np.ndarray
+
+    @cached_property
+    def padded(self) -> _PaddedFlips:
+        """Return the flips as the CPU sampler's kernels apply them."""
+        return _padded_flips(self)
 
 
 class _FireTables(NamedTuple):
@@ -821,6 +841,12 @@ class _FireTables(NamedTuple):
     The samplers pick outcomes with Walker alias tables: among a channel's ``n``
     outcomes from ``first``, slot ``i`` is outcome ``first + i`` with probability
     ``alias_prob[first + i]`` and otherwise ``alias_index[first + i]``.
+
+    The channels of equal fire probability form a group: group ``g`` is the
+    channels ``group_channel[group_start[g] : group_start[g+1]]``, whose trials
+    the samplers draw as one sequence of geometric skips
+    ``floor(log(1 - u) * group_scale[g])``, with ``group_scale[g] = 1 / log1p(-p)``
+    clamped to a finite value.
     """
 
     p_fire: np.ndarray
@@ -828,6 +854,9 @@ class _FireTables(NamedTuple):
     flips: WordTables
     alias_prob: np.ndarray
     alias_index: np.ndarray
+    group_start: np.ndarray
+    group_channel: np.ndarray
+    group_scale: np.ndarray
 
 
 def _fire_tables(
@@ -874,8 +903,18 @@ def _fire_tables(
             flip_start.append(len(flip_cols))
     starts = np.array(outcome_start, dtype=np.int64)
     alias_prob, alias_index = _alias_tables(starts, np.array(cdf, dtype=np.float64))
+    fire_probs = np.array(p_fire, dtype=np.float64)
+    group_p, group = np.unique(fire_probs, return_inverse=True)
+    group_start = np.zeros(len(group_p) + 1, dtype=np.int64)
+    np.cumsum(np.bincount(group, minlength=len(group_p)), out=group_start[1:])
+    with np.errstate(divide="ignore", over="ignore"):
+        scale = 1.0 / np.log1p(-group_p)
+    # NOTE: 1 / log1p(-p) overflows for p below about 1e-308; a finite scale makes
+    # a logarithm of 0 a skip of 0, not NaN. For p = 1 it is -0, and every trial
+    # fires.
+    scale = np.maximum(scale, np.finfo(np.float64).min)
     return _FireTables(
-        p_fire=np.array(p_fire, dtype=np.float64),
+        p_fire=fire_probs,
         outcome_start=starts,
         flips=WordTables(
             np.array(flip_start, dtype=np.int64),
@@ -884,6 +923,9 @@ def _fire_tables(
         ),
         alias_prob=alias_prob,
         alias_index=alias_index,
+        group_start=group_start,
+        group_channel=np.argsort(group, kind="stable").astype(np.int64),
+        group_scale=scale,
     )
 
 
@@ -913,64 +955,203 @@ def _alias_tables(
     return alias_prob, alias_index
 
 
-@jit
-def _pick_outcome(state, first, last, alias_prob, alias_index):
-    """Return the advanced state and an outcome among ``first … last - 1``."""
-    count = last - first
-    if count == 1:
-        return state, first
-    state, u = next_uniform(state)
-    x = u * count
-    slot = int(x)
-    k = first + slot
-    # NOTE: a select, not a branch: which one applies is random, so a branch
-    # would often be mispredicted.
-    keep = np.int64(x - slot < alias_prob[k])
-    alias = alias_index[k]
-    return state, alias ^ ((alias ^ k) & -keep)
+class _PaddedFlips(NamedTuple):
+    """Each fault outcome's flips, padded to one count for the kernels.
+
+    Outcome ``k`` XORs ``mask[k, j]`` into word ``word[k, j]`` of its row (word
+    ``j`` if ``dense``) for every ``j``, then ``over_mask[i]`` into word
+    ``over_word[i]`` for ``i`` in ``over_start[k] … over_start[k+1] - 1``.
+    Padding masks are 0. The first loop has the same length for every fault,
+    so the CPU predicts its end, unlike that of a loop over an outcome's flips.
+    """
+
+    word: np.ndarray
+    mask: np.ndarray
+    over_start: np.ndarray
+    over_word: np.ndarray
+    over_mask: np.ndarray
+    dense: bool
+
+
+def _padded_flips(flips: WordTables) -> _PaddedFlips:
+    """Return ``flips`` padded to one count for every outcome.
+
+    Flips within the first ``_DENSE_WORDS`` words of a row become a dense row of
+    masks per outcome. Otherwise every outcome gets the median number of flips,
+    and the flips past it go to the overflow list.
+    """
+    count = np.diff(flips.start)
+    outcome = np.repeat(np.arange(len(count)), count)
+    width = int(flips.word.max(initial=-1)) + 1
+    if width <= _DENSE_WORDS:
+        dense = np.zeros((len(count), width), dtype=flips.mask.dtype)
+        np.bitwise_xor.at(dense, (outcome, flips.word), flips.mask)
+        return _PaddedFlips(
+            np.zeros((len(count), 0), dtype=np.int64),
+            dense,
+            np.zeros(len(count) + 1, dtype=np.int64),
+            flips.word[:0],
+            flips.mask[:0],
+            True,
+        )
+    # NOTE: the median, not a count that nearly every outcome fits: padding
+    # lengthens every fault's loop and the tables, which cost more than the
+    # overflow loop. On tsim-bench's distillation_15to1_T_d9 (rows of 232
+    # words), padding to the 99% quantile (14 flips; the median is 4) sampled
+    # at 0.73 times the rate of a plain loop over each outcome's flips, the
+    # median at 1.16 times.
+    pad = int(np.ceil(np.median(count)))
+    rank = np.arange(len(flips.word)) - np.repeat(flips.start[:-1], count)
+    padded = rank < pad
+    word = np.zeros((len(count), pad), dtype=np.int64)
+    mask = np.zeros((len(count), pad), dtype=flips.mask.dtype)
+    word[outcome[padded], rank[padded]] = flips.word[padded]
+    mask[outcome[padded], rank[padded]] = flips.mask[padded]
+    over_start = np.zeros(len(count) + 1, dtype=np.int64)
+    np.cumsum(np.maximum(count - pad, 0), out=over_start[1:])
+    return _PaddedFlips(
+        word, mask, over_start, flips.word[~padded], flips.mask[~padded], False
+    )
+
+
+@intrinsic
+def _select_intrinsic(typingctx, condition, if_true, if_false):
+    """Return ``if_true if condition else if_false``, as a conditional move.
+
+    LLVM turns a select with a loaded operand into a branch on x86, which is
+    often mispredicted when random draws decide it. Marked unpredictable, the
+    select stays a conditional move.
+    """
+    if if_true != if_false or not isinstance(condition, types.Boolean):
+        return None
+
+    def codegen(context, builder, signature, args):
+        value = builder.select(*args)
+        value.set_metadata("unpredictable", builder.module.add_metadata([]))
+        return value
+
+    return if_true(condition, if_true, if_false), codegen
+
+
+def _select(condition: bool, if_true: int, if_false: int) -> int:
+    """Return ``if_true if condition else if_false``; kernels compile it to a conditional move."""
+    return if_true if condition else if_false
+
+
+lower_to(_select, _select_intrinsic)
 
 
 @jit
 def _sample_block(
-    out, state, p_fire, outcome_start, alias_prob, alias_index, flip_start, word, mask
+    out,
+    seed,
+    group_start,
+    group_channel,
+    group_scale,
+    outcome_start,
+    alias_prob,
+    alias_index,
+    word,
+    mask,
+    over_start,
+    over_word,
+    over_mask,
+    dense,
 ):
-    """Clear the rows of ``out``, then XOR in every channel's outcomes.
+    """Clear the rows of ``out``, then XOR in every channel's faults.
 
-    Outcome ``k`` XORs ``mask[j]`` into ``out[row, word[j]]`` for ``j`` in
-    ``flip_start[k] … flip_start[k+1] - 1`` (``WordTables``).
+    The channels of a group make one sequence of trials, channel major: with
+    ``rows`` the number of rows rounded up to a power of two, trial ``t`` is the
+    group's channel ``t // rows`` on row ``t % rows``, and trials past the last
+    row are dropped. Geometric skips find the trials that fire, from logarithms
+    that ``fill_log1m`` draws from the stream ``seed``. The block's fault ``i``
+    picks its outcome from the alias tables with draw ``i`` of the stream
+    ``seed ^ _OUTCOME_SALT`` and XORs the outcome's flips (``_PaddedFlips``)
+    into its row.
     """
+    num_rows = out.shape[0]
     out[:] = 0
-    for c in range(len(p_fire)):
-        log_keep = np.log1p(-p_fire[c])
-        first, last = outcome_start[c], outcome_start[c + 1]
-        row = -1.0
+    log_rows = 0
+    while (1 << log_rows) < num_rows:
+        log_rows += 1
+    logs = np.empty(_DRAWS)
+    drawn, used = 0, _DRAWS
+    outcome_seed = seed ^ _OUTCOME_SALT
+    faults = 0
+    for g in range(len(group_scale)):
+        scale = group_scale[g]
+        first_channel = group_start[g]
+        trials = float((group_start[g + 1] - first_channel) << log_rows)
+        trial = -1.0
         while True:
-            state, skip = next_skip(state, log_keep)
-            row += 1.0 + skip
-            if row >= out.shape[0]:
+            if used == _DRAWS:
+                fill_log1m(logs, seed, drawn)
+                drawn += _DRAWS
+                used = 0
+            trial += 1.0 + np.floor(logs[used] * scale)
+            used += 1
+            if trial >= trials:
                 break
-            state, k = _pick_outcome(state, first, last, alias_prob, alias_index)
-            for j in range(flip_start[k], flip_start[k + 1]):
-                out[int(row), word[j]] ^= mask[j]
+            t = int(trial)
+            row = t & ((1 << log_rows) - 1)
+            if row >= num_rows:
+                continue
+            c = group_channel[first_channel + (t >> log_rows)]
+            first = outcome_start[c]
+            _, z = splitmix64(outcome_seed + np.uint64(faults) * GOLDEN)
+            faults += 1
+            # NOTE: a signed conversion: an unsigned one takes a branch on x86.
+            x = np.int64(z >> np.uint64(11)) * (
+                2.0**-53 * (outcome_start[c + 1] - first)
+            )
+            slot = int(x)
+            k = first + slot
+            k = _select(x - slot < alias_prob[k], k, alias_index[k])
+            if dense:
+                for j in range(mask.shape[1]):
+                    out[row, j] ^= mask[k, j]
+            else:
+                for j in range(mask.shape[1]):
+                    out[row, word[k, j]] ^= mask[k, j]
+                for j in range(over_start[k], over_start[k + 1]):
+                    out[row, over_word[j]] ^= over_mask[j]
 
 
 @kernel
 def _sample_blocks(
-    out, seeds, p_fire, outcome_start, alias_prob, alias_index, flip_start, word, mask
+    out,
+    seeds,
+    group_start,
+    group_channel,
+    group_scale,
+    outcome_start,
+    alias_prob,
+    alias_index,
+    word,
+    mask,
+    over_start,
+    over_word,
+    over_mask,
+    dense,
 ):
-    """Sample block ``b`` of ``_BLOCK_SHOTS`` rows from the stream ``seeds[b]``."""
+    """Sample block ``b`` of ``_BLOCK_SHOTS`` rows from the seed ``seeds[b]``."""
     for b in numba.prange(len(seeds)):
         rows = out[b * _BLOCK_SHOTS : (b + 1) * _BLOCK_SHOTS]
         _sample_block(
             rows,
             seeds[b],
-            p_fire,
+            group_start,
+            group_channel,
+            group_scale,
             outcome_start,
             alias_prob,
             alias_index,
-            flip_start,
             word,
             mask,
+            over_start,
+            over_word,
+            over_mask,
+            dense,
         )
 
 
@@ -1006,13 +1187,18 @@ def _screen_rows(rows, constant, screen, keep):
 def _sample_screened_blocks(
     out,
     seeds,
-    p_fire,
+    group_start,
+    group_channel,
+    group_scale,
     outcome_start,
     alias_prob,
     alias_index,
-    flip_start,
     word,
     mask,
+    over_start,
+    over_word,
+    over_mask,
+    dense,
     constant,
     screen,
     keep,
@@ -1024,13 +1210,18 @@ def _sample_screened_blocks(
         _sample_block(
             rows,
             seeds[b],
-            p_fire,
+            group_start,
+            group_channel,
+            group_scale,
             outcome_start,
             alias_prob,
             alias_index,
-            flip_start,
             word,
             mask,
+            over_start,
+            over_word,
+            over_mask,
+            dense,
         )
         kept[b] = _screen_rows(
             rows, constant, screen, keep[b * _BLOCK_SHOTS : (b + 1) * _BLOCK_SHOTS]
