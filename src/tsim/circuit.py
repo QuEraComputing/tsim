@@ -545,6 +545,9 @@ class Circuit:
         The converter uses a noiseless reference sample, collected from the circuit
         using Stim's Tableau simulator during initialization of the converter, as a
         baseline for determining what the expected value of a detector is.
+        Tsim expands Clifford rotations before computing the reference. For
+        non-Clifford gates, Stim uses the stand-ins in ``stim_circuit``, so the
+        reference may differ from a noiseless Tsim sample.
 
         Note that the expected behavior of gauge detectors (detectors that are not
         actually deterministic under noiseless execution) can vary depending on the
@@ -562,7 +565,7 @@ class Circuit:
             An initialized stim.CompiledMeasurementsToDetectionEventsConverter.
 
         """
-        return self._stim_circ.compile_m2d_converter(
+        return self.stim_circuit.compile_m2d_converter(
             skip_reference_sample=skip_reference_sample
         )
 
