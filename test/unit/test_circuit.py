@@ -689,10 +689,16 @@ def test_compile_m2d_converter():
     assert isinstance(converter, stim.CompiledMeasurementsToDetectionEventsConverter)
 
 
-def test_compile_m2d_converter_skip_reference():
-    c = Circuit("M 0\nDETECTOR rec[-1]")
-    converter = c.compile_m2d_converter(skip_reference_sample=True)
-    assert isinstance(converter, stim.CompiledMeasurementsToDetectionEventsConverter)
+@pytest.mark.parametrize("skip_reference_sample", [False, True])
+def test_compile_m2d_converter_clifford_rotation(skip_reference_sample):
+    c = Circuit("R_X(1) 0\nM 0\nDETECTOR rec[-1]\nOBSERVABLE_INCLUDE(0) rec[-1]")
+    converter = c.compile_m2d_converter(skip_reference_sample=skip_reference_sample)
+    events = converter.convert(
+        measurements=np.array([[1], [0]], dtype=bool), append_observables=True
+    )
+    # R_X(1) prepares |1>, so only the second row flips relative to the reference.
+    expected = [[1, 1], [0, 0]] if skip_reference_sample else [[0, 0], [1, 1]]
+    np.testing.assert_array_equal(events, expected)
 
 
 def test_tcount_no_t_gates():
