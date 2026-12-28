@@ -83,4 +83,5 @@ def prepare_graph(circuit: Circuit, *, sample_detectors: bool) -> SamplingGraph:
         num_outputs=len(graph.outputs()),
         num_detectors=len(builder.detectors),
         layout=ParamLayout(builder.num_error_bits),
+        sample_detectors=sample_detectors,
     )

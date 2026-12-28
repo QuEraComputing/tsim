@@ -136,12 +136,19 @@ class Schedule:
     width: int
 
 
-def schedule(ops: PauliOps, defer: bool = False) -> Schedule:
+def schedule(
+    ops: PauliOps,
+    defer: bool = False,
+    *,
+    observables: np.ndarray | None = None,
+) -> Schedule:
     """Return an order of ``ops`` that keeps the active width small.
 
     With ``defer``, a measurement waits until the rotations left to run before it
     would all widen the array, or until the end: it runs after every rotation
-    that it does not need to precede.
+    that it does not need to precede. With ``observables`` (a boolean mask over
+    the output slots), observable measurements wait until every detector
+    measurement that does not depend on an observable has run.
     """
     num_ops = ops.num_ops
     before = np.triu(anticommutation(ops), 1)
@@ -149,6 +156,21 @@ def schedule(ops: PauliOps, defer: bool = False) -> Schedule:
     successors = [np.flatnonzero(before[i]) for i in range(num_ops)]
     waiting = before.sum(axis=0)
     is_measurement = ops.kind == MEASUREMENT
+    recorded = is_measurement & (ops.slot >= 0)
+    if observables is not None and len(observables):
+        obs_mask = np.asarray(observables, dtype=bool)
+        slots = np.maximum(ops.slot, 0)
+        is_observable = recorded & obs_mask[slots]
+        detectors = recorded & ~obs_mask[slots]
+        if is_observable.any() and detectors.any():
+            depends_on_obs = is_observable | ancestors[:, is_observable].any(axis=1)
+            detectors = detectors & ~depends_on_obs
+        else:
+            depends_on_obs = np.zeros(num_ops, dtype=bool)
+            detectors = np.zeros(num_ops, dtype=bool)
+    else:
+        depends_on_obs = np.zeros(num_ops, dtype=bool)
+        detectors = np.zeros(num_ops, dtype=bool)
     done = np.zeros(num_ops, dtype=bool)
     group = StabilizerGroup(ops.num_lines)
     order: list[int] = []
@@ -180,18 +202,31 @@ def schedule(ops: PauliOps, defer: bool = False) -> Schedule:
         progressed = True
         while progressed:
             progressed = False
+            hold = bool(np.any(~done & detectors))
             for j in np.flatnonzero(~done):
-                if waiting[j] or (defer and is_measurement[j]):
+                if (
+                    waiting[j]
+                    or (hold and depends_on_obs[j])
+                    or (defer and is_measurement[j])
+                ):
                     continue
                 keeps_width = not group.anticommuting(ops.x[j], ops.z[j]).any()
                 if is_measurement[j] or keeps_width:
                     run(int(j))
                     progressed = True
+                    if hold and detectors[j]:
+                        hold = bool(np.any(~done & detectors))
             if defer and not progressed:
-                for j in np.flatnonzero(~done & is_measurement & (waiting == 0)):
+                ready = ~done & is_measurement & (waiting == 0)
+                if hold:
+                    ready = ready & ~depends_on_obs
+                for j in np.flatnonzero(ready):
                     run(int(j))
                     progressed = True
-        pending = np.flatnonzero(~done & is_measurement)
+        pending_mask = ~done & is_measurement
+        if np.any(~done & detectors):
+            pending_mask = pending_mask & ~depends_on_obs
+        pending = np.flatnonzero(pending_mask)
         if len(pending) == 0:
             for j in np.flatnonzero(~done):
                 run(int(j))

@@ -141,7 +141,11 @@ class ShotPlan:
 
 
 def shot_plan(
-    layout: ShotLayout, num_detectors: int, mask: np.ndarray | None
+    layout: ShotLayout,
+    num_detectors: int,
+    mask: np.ndarray | None,
+    *,
+    observables_from: int | None = None,
 ) -> ShotPlan:
     """Return the plan of ``layout`` for a postselection ``mask`` over the detectors."""
     num_outputs, words = layout.num_outputs, layout.output_words
@@ -150,7 +154,11 @@ def shot_plan(
         postselected[:num_detectors] = mask
     programs = tuple(
         lane_program(
-            component, key, key_start, postselected[list(component.output_indices)]
+            component,
+            key,
+            key_start,
+            postselected[list(component.output_indices)],
+            observables_from=observables_from,
         )
         for component, key, key_start in zip(
             layout.components, layout.keys, layout.key_starts, strict=True
@@ -236,6 +244,16 @@ def _compact(rows, alive, width):
     return target
 
 
+@jit
+def _fill_direct_expectations(words, cols, bits, ev):
+    """Write ``(-1)^bit`` to ``ev[:, cols]`` for the direct observable ``bits``."""
+    for s in range(words.shape[0]):
+        for k in range(len(cols)):
+            b = bits[k]
+            bit = (words[s, b >> 6] >> np.uint64(b & 63)) & np.uint64(1)
+            ev[s, cols[k]] = -1.0 if bit else 1.0
+
+
 @kernel
 def _copy_kept(words, keep, size, kept, starts, out):
     """Copy the rows ``keep`` flags in each run of ``size`` rows to ``out``, in order.
@@ -299,6 +317,25 @@ def _shrink(words: np.ndarray, rows: int) -> np.ndarray:
     """
     words.resize((rows, words.shape[1]), refcheck=False)
     return words
+
+
+def _merge_parts(chunks: list[np.ndarray], default: np.ndarray) -> np.ndarray:
+    """Concatenate ``chunks`` along axis 0 while releasing each part early."""
+    if not chunks:
+        return default.copy() if default.base is not None else default
+    if len(chunks) == 1:
+        arr = chunks.pop()
+        return arr.copy() if arr.base is not None else arr
+    rows = sum(len(c) for c in chunks)
+    out = np.empty((rows, *chunks[0].shape[1:]), dtype=chunks[0].dtype)
+    offset = 0
+    for i in range(len(chunks)):
+        end = offset + len(chunks[i])
+        out[offset:end] = chunks[i]
+        chunks[i] = default
+        offset = end
+    chunks.clear()
+    return out
 
 
 def bool_outputs(words: np.ndarray, columns: np.ndarray) -> np.ndarray:
@@ -372,6 +409,20 @@ class ShotSampler:
         self._layout = shot_layout(program, channels)
         self._channels = channels
         self._num_detectors = num_detectors
+        self._observables_from = num_detectors if program.sample_detectors else None
+        self._num_observables = (
+            max(0, self._layout.num_outputs - num_detectors)
+            if program.sample_detectors
+            else 0
+        )
+        obs_bits = (
+            np.arange(num_detectors, self._layout.num_outputs, dtype=np.int64)
+            if program.sample_detectors
+            else np.empty(0, dtype=np.int64)
+        )
+        direct_obs = self._layout.direct[obs_bits]
+        self._direct_obs_cols = np.flatnonzero(direct_obs).astype(np.int64)
+        self._direct_obs_bits = obs_bits[direct_obs]
         # NOTE: private switch for tests and benchmarks; samples do not depend on it.
         self._share = True
         components, reference = seed.spawn(2)
@@ -379,7 +430,7 @@ class ShotSampler:
         # NOTE: reference samples draw from their own stream, so that asking for
         # one leaves the samples of a seed alone.
         self._reference_seeds = np.random.default_rng(reference)
-        self._plans: dict[bytes, ShotPlan] = {}
+        self._plans: dict[tuple[bytes, bool], ShotPlan] = {}
         self._widest = max((c.width for c in self._layout.components), default=0)
         self._direct_tables: WordTables | None = None
         # NOTE: noise words of a program without components, reused by the calls
@@ -419,11 +470,18 @@ class ShotSampler:
         )
         return 8 * self._layout.num_words + lane + 32
 
-    def plan(self, mask: np.ndarray | None) -> ShotPlan:
+    def plan(self, mask: np.ndarray | None, *, expectations: bool = False) -> ShotPlan:
         """Return the plan for a postselection ``mask``."""
-        key = b"" if mask is None else np.asarray(mask, bool).tobytes()
+        mask_key = b"" if mask is None else np.asarray(mask, bool).tobytes()
+        key = (mask_key, bool(expectations))
         if key not in self._plans:
-            self._plans[key] = shot_plan(self._layout, self._num_detectors, mask)
+            obs_from = self._observables_from if expectations else None
+            self._plans[key] = shot_plan(
+                self._layout,
+                self._num_detectors,
+                mask,
+                observables_from=obs_from,
+            )
         return self._plans[key]
 
     def sample(
@@ -435,12 +493,14 @@ class ShotSampler:
         batch_size: int | None = None,
         mask: np.ndarray | None = None,
         flip: np.ndarray | None = None,
+        expectations: bool = False,
     ) -> tuple[list[np.ndarray], float]:
         """Return the output bits ``columns`` of ``shots`` shots and the largest norm deviation.
 
-        Each list of columns gives an array, as ``read_outputs`` reads it. A call
-        whose shot words do not fit in a quarter of the free memory runs in parts
-        of whole noise blocks, which draw the samples of the whole call.
+        Each list of columns gives an array, as ``read_outputs`` reads it; with
+        ``expectations``, the observables' ``float64`` expectations are appended.
+        A call whose shot words do not fit in a quarter of the free memory runs
+        in parts of whole noise blocks, which draw the samples of the whole call.
 
         Args:
             shots: Number of shots.
@@ -453,64 +513,114 @@ class ShotSampler:
                 skips the components, and the components prune shots at their
                 postselected outputs.
             flip: A reference bit per output, XOR-ed in before the tests.
+            expectations: Whether to also compute and append a ``float64`` array
+                of per-shot ``(-1)^obs`` expectations of shape
+                ``(rows, num_observables)``.
 
         """
-        plan = self.plan(mask)
-        num_outputs, part = self._layout.num_outputs, self._part_shots()
-        if shots == 0:
-            # NOTE: an empty call draws no seeds, so it leaves the next samples alone.
-            words = np.empty((0, self._layout.num_words), dtype=np.uint64)
-            return [
-                read_outputs(words, c, num_outputs, bit_packed=bit_packed)
-                for c in columns
-            ], 0.0
-        constant = self._constant(flip)
-        noise_seeds = self._channels.block_seeds(shots)
-        seeds = self._next_seeds(self._seeds)
+        plan = self.plan(mask, expectations=expectations)
+        num_obs = self._num_observables
+        extra = num_obs if expectations else 0
+        num_outputs = self._layout.num_outputs
 
-        def read(words: np.ndarray) -> list[np.ndarray]:
-            return [
+        def read(words: np.ndarray, ev: np.ndarray | None) -> list[np.ndarray]:
+            arrays = [
                 read_outputs(words, c, num_outputs, bit_packed=bit_packed)
                 for c in columns
             ]
+            if ev is not None:
+                arrays.append(ev)
+            return arrays
 
-        if shots <= part:
-            words, deviation = self._sample_part(
-                0, shots, noise_seeds, seeds, plan, constant, batch_size
+        def own(arrays: list[np.ndarray]) -> list[np.ndarray]:
+            if not (expectations and plan.rejected):
+                return arrays
+            return [a.copy() if a.base is not None else a for a in arrays]
+
+        if shots == 0:
+            # NOTE: an empty call draws no seeds, so it leaves the next samples alone.
+            empty_ev = (
+                np.empty((0, num_obs), dtype=np.float64) if expectations else None
             )
-            return read(words), deviation
-        outputs = [
-            (
-                np.empty((shots, -(-len(c) // 8)), dtype=np.uint8)
-                if bit_packed
-                else np.empty((shots, len(c)), dtype=np.bool_)
+            empty_words = np.empty((0, self._layout.num_words), np.uint64)
+            return own(read(empty_words, empty_ev)), 0.0
+        constant = self._constant(flip)
+        noise_seeds = self._channels.block_seeds(shots)
+        seeds = self._next_seeds(self._seeds)
+        if shots <= self._part_shots(extra):
+            words, ev, deviation = self._sample_part(
+                0, shots, noise_seeds, seeds, plan, constant, batch_size, expectations
             )
-            for c in columns
+            return own(read(words, ev)), deviation
+        outputs: list[np.ndarray] | None = None
+        if not plan.rejected:
+            outputs = [
+                (
+                    np.empty((shots, -(-len(c) // 8)), dtype=np.uint8)
+                    if bit_packed
+                    else np.empty((shots, len(c)), dtype=np.bool_)
+                )
+                for c in columns
+            ]
+            if expectations:
+                outputs.append(np.empty((shots, num_obs), dtype=np.float64))
+        kept_parts: list[list[np.ndarray]] = [
+            [] for _ in range(len(columns) + int(expectations))
         ]
-        filled = 0
-        deviation = 0.0
-        for start in range(0, shots, part):
-            stop = min(start + part, shots)
-            words, part_deviation = self._sample_part(
-                start, stop, noise_seeds, seeds, plan, constant, batch_size
+        start, deviation = 0, 0.0
+        while start < shots:
+            stop = min(start + self._part_shots(extra), shots)
+            words, part_ev, part_deviation = self._sample_part(
+                start,
+                stop,
+                noise_seeds,
+                seeds,
+                plan,
+                constant,
+                batch_size,
+                expectations,
             )
-            arrays = read(words)
-            count = len(arrays[0]) if arrays else stop - start
-            for out, array in zip(outputs, arrays, strict=True):
-                out[filled : filled + count] = array
-            filled += count
+            arrays = read(words, part_ev)
+            if outputs is not None:
+                for out, array in zip(outputs, arrays, strict=True):
+                    out[start:stop] = array
+            elif arrays and len(arrays[0]):
+                for chunks, array in zip(kept_parts, arrays, strict=True):
+                    chunks.append(array)
             # NOTE: written so that a NaN deviation sticks.
             if part_deviation > deviation or part_deviation != part_deviation:
                 deviation = part_deviation
-        return [out[:filled] for out in outputs], deviation
+            start = stop
+        if outputs is not None:
+            return outputs, deviation
+        empty_ev = np.empty((0, num_obs), dtype=np.float64) if expectations else None
+        defaults = read(np.empty((0, self._layout.num_words), np.uint64), empty_ev)
+        merged = [
+            _merge_parts(chunks, default)
+            for chunks, default in zip(kept_parts, defaults, strict=True)
+        ]
+        kept_parts.clear()
+        return merged, deviation
 
-    def _part_shots(self) -> int:
+    def _part_shots(self, extra_words: int = 0) -> int:
         """Return the shots of a part: whole noise blocks whose words fit in memory.
 
-        That is a quarter of the free memory: half of the sampling budget.
+        That is a quarter of the free memory: half of the sampling budget. At
+        least one whole noise block (``_BLOCK_SHOTS``) is always taken so block
+        noise seeds stay aligned, even under a smaller budget.
         """
-        fits = memory_budget() // (2 * 8 * max(1, self._layout.num_words))
+        per_shot = max(1, self._layout.num_words + extra_words)
+        fits = memory_budget() // (2 * 8 * per_shot)
         return _BLOCK_SHOTS * max(1, fits // _BLOCK_SHOTS)
+
+    def _direct_ev(self, words: np.ndarray) -> np.ndarray:
+        """Return ``(-1)^bit`` expectations of direct observables from ``words``."""
+        ev = np.zeros((len(words), self._num_observables), dtype=np.float64)
+        if len(self._direct_obs_cols) and len(words):
+            _fill_direct_expectations(
+                words, self._direct_obs_cols, self._direct_obs_bits, ev
+            )
+        return ev
 
     def _sample_part(
         self,
@@ -521,8 +631,9 @@ class ShotSampler:
         plan: ShotPlan,
         constant: np.ndarray,
         batch_size: int | None,
-    ) -> tuple[np.ndarray, float]:
-        """Return the shot words of a call's shots ``start … stop-1`` and their deviation.
+        expectations: bool = False,
+    ) -> tuple[np.ndarray, np.ndarray | None, float]:
+        """Return words, optional expectations and deviation of ``start … stop-1``.
 
         With a postselected detector, only the shots that pass postselection
         are returned, and only their output words. ``noise_seeds`` seed the
@@ -531,41 +642,68 @@ class ShotSampler:
         """
         shots = stop - start
         width = self._layout.output_words
+        num_obs = self._num_observables
         blocks = noise_seeds[start // _BLOCK_SHOTS : -(-stop // _BLOCK_SHOTS)]
         if shots and not self._layout.components and plan.rejected:
-            return self._sample_screened(shots, blocks, plan, constant), 0.0
+            words = self._sample_screened(shots, blocks, plan, constant)
+            return words, (self._direct_ev(words) if expectations else None), 0.0
         words = np.empty((shots, self._layout.num_words), dtype=np.uint64)
         if shots == 0:
-            return words, 0.0
+            empty_ev = (
+                np.empty((0, num_obs), dtype=np.float64) if expectations else None
+            )
+            return words, empty_ev, 0.0
         self._channels.sample_words(words, self._layout.noise, blocks)
         if not self._layout.components and not (constant.any() or plan.screen.any()):
             # NOTE: direct outputs without constants are their noise bits.
-            return words, 0.0
+            return words, (self._direct_ev(words) if expectations else None), 0.0
         threads = numba.get_num_threads()
-        chunk, workers = self._schedule(shots, batch_size, threads)
+        watched_bytes = (
+            max((8 * lp.num_watched for lp in plan.programs), default=0)
+            if expectations
+            else 0
+        )
+        chunk, workers = self._schedule(
+            shots, batch_size, threads, extra_lane_bytes=watched_bytes
+        )
+        ev = np.zeros((shots, num_obs), dtype=np.float64) if expectations else None
+        direct_cols, direct_bits = self._direct_obs_cols, self._direct_obs_bits
 
         def run(offset: int) -> tuple[list[tuple], int]:
             rows = words[offset : offset + chunk]
+            chunk_ev = None if ev is None else ev[offset : offset + chunk]
             alive = np.empty(len(rows), dtype=np.bool_)
             stats = self._run_chunk(
-                rows, alive, plan, constant, start + offset, seeds, threads
+                rows, alive, plan, constant, start + offset, seeds, threads, chunk_ev
             )
             # NOTE: each chunk moves its survivors to its front on its own thread.
-            kept = _compact(rows, alive, width) if plan.rejected else len(rows)
+            if plan.rejected:
+                kept = _compact(rows, alive, width)
+                if chunk_ev is not None:
+                    _compact(chunk_ev, alive, num_obs)
+            else:
+                kept = len(rows)
+            if chunk_ev is not None and len(direct_cols) and kept:
+                _fill_direct_expectations(
+                    rows[:kept], direct_cols, direct_bits, chunk_ev[:kept]
+                )
             return stats, kept
 
         offsets = range(0, shots, chunk)
         results = run_tasks(run, offsets, workers)
         deviation = self._record([stats for result, _ in results for stats in result])
         if not plan.rejected:
-            return words, deviation
+            return words, ev, deviation
         kept = np.array([k for _, k in results], dtype=np.int64)
         filled = _join(words, kept, chunk, width)
+        if ev is not None:
+            _join(ev, kept, chunk, num_obs)
+            ev = _shrink(ev, filled)
         # NOTE: the output words alone, so that bit-packed outputs can be views.
         if width == words.shape[1]:
-            return _shrink(words, filled), deviation
+            return _shrink(words, filled), ev, deviation
         # NOTE: a copy even of one row, which a view would not release.
-        return words[:filled, :width].copy(), deviation
+        return words[:filled, :width].copy(), ev, deviation
 
     def __getstate__(self) -> dict:
         """Pickle without the scratch words and their lock."""
@@ -659,7 +797,12 @@ class ShotSampler:
         return stream.integers(0, 2**64, size=count, dtype=np.uint64)
 
     def _schedule(
-        self, shots: int, batch_size: int | None, threads: int
+        self,
+        shots: int,
+        batch_size: int | None,
+        threads: int,
+        *,
+        extra_lane_bytes: int = 0,
     ) -> tuple[int, int]:
         """Return the shots of a chunk and how many chunks run at once.
 
@@ -670,7 +813,7 @@ class ShotSampler:
         as there are threads, if they fit in half of the free memory, and
         smaller ones, or fewer, if not.
         """
-        fits = max(1, memory_budget() // self.bytes_per_shot())
+        fits = max(1, memory_budget() // (self.bytes_per_shot() + extra_lane_bytes))
         # NOTE: the least size outweighs a chunk's fixed cost; a wide component's
         # shots do so sooner, so that its small calls still fill every thread.
         least = max(1, min(MIN_CHUNK_SHOTS, PARALLEL_WORK >> self._widest))
@@ -692,6 +835,7 @@ class ShotSampler:
         first_shot: int,
         seeds: np.ndarray,
         threads: int,
+        ev: np.ndarray | None = None,
     ) -> list[tuple]:
         """Screen the rows' shots and run the components on them.
 
@@ -720,6 +864,7 @@ class ShotSampler:
                     shared._POISON,
                     PARALLEL_WORK,
                     threads,
+                    ev,
                 )
             )
         return stats

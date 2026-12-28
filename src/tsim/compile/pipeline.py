@@ -75,7 +75,10 @@ def compile_program(
                 "strategy='active_statevector' samples outcomes and cannot compute "
                 f"probabilities. {STABILIZER_RANK_HINT}"
             )
-        compile_component = compile_statevector_component
+        observables_from = prepared.num_detectors if prepared.sample_detectors else None
+        compile_component = partial(
+            compile_statevector_component, observables_from=observables_from
+        )
     else:
         compile_component = partial(_compile_component, mode=mode, strategy=strategy)
     graph = prepared.graph
@@ -119,6 +122,7 @@ def compile_program(
         output_reindex=None if is_identity else reindex,
         num_outputs=prepared.num_outputs,
         num_detectors=prepared.num_detectors,
+        sample_detectors=prepared.sample_detectors,
     )
 
 

@@ -420,6 +420,8 @@ class _CompiledSamplerBase:
         )
 
         self.circuit = circuit
+        self._strategy = strategy
+        self._device = device
         self._num_detectors = prepared.num_detectors
         program = self._program
         # NOTE: programs of statevector components, and programs without components
@@ -471,6 +473,7 @@ class _CompiledSamplerBase:
         bit_packed: bool,
         mask: np.ndarray | None = None,
         referenced: np.ndarray | None = None,
+        expectations: bool = False,
     ) -> list[np.ndarray]:
         """Return the output bits of ``shots`` shots, an array per entry of ``columns``.
 
@@ -483,6 +486,8 @@ class _CompiledSamplerBase:
                 ``CompiledDetectorSampler.sample``, if any.
             referenced: The outputs that a noiseless reference sample is XOR-ed
                 into, before the postselection tests, if any.
+            expectations: Whether to also compute and append per-shot ``float64``
+                observable expectations.
 
         """
         _check_sizes(shots, batch_size)
@@ -495,10 +500,16 @@ class _CompiledSamplerBase:
                 mask=mask,
                 referenced=referenced,
             )
-        flip = None if referenced is None else self._reference_sample() & referenced
+        flip = (
+            None
+            if shots == 0 or referenced is None
+            else self._reference_sample() & referenced
+        )
         # NOTE: only the shot words are filtered by a mask; the noise sampler
         # writes direct outputs straight into boolean rows otherwise.
-        if not (self._program.components or bit_packed or mask is not None):
+        if not (
+            self._program.components or bit_packed or mask is not None or expectations
+        ):
             samples = self._shots.direct_bools(shots, flip, batch_size)
             return [_take_columns(samples, c) for c in columns]
         arrays, deviation = self._shots.sample(
@@ -508,6 +519,7 @@ class _CompiledSamplerBase:
             batch_size=batch_size,
             mask=mask,
             flip=flip,
+            expectations=expectations,
         )
         _check_norm(deviation, StatevectorComponent.norm_warning_threshold)
         return arrays
@@ -1085,6 +1097,22 @@ class CompiledDetectorSampler(_CompiledSamplerBase):
         shots: int,
         *,
         batch_size: int | None = None,
+        prepend_observables: Literal[False] = False,
+        append_observables: Literal[False] = False,
+        separate_observables: Literal[True],
+        bit_packed: Literal[False] = False,
+        use_detector_reference_sample: bool = False,
+        use_observable_reference_sample: bool = False,
+        postselection_mask: np.ndarray | None = None,
+        observable_expectations: bool = False,
+    ) -> tuple[np.ndarray, np.ndarray]: ...
+
+    @overload
+    def sample(
+        self,
+        shots: int,
+        *,
+        batch_size: int | None = None,
         prepend_observables: bool = False,
         append_observables: bool = False,
         separate_observables: Literal[True],
@@ -1092,6 +1120,7 @@ class CompiledDetectorSampler(_CompiledSamplerBase):
         use_detector_reference_sample: bool = False,
         use_observable_reference_sample: bool = False,
         postselection_mask: np.ndarray | None = None,
+        observable_expectations: Literal[False] = False,
     ) -> tuple[np.ndarray, np.ndarray]: ...
 
     @overload
@@ -1107,6 +1136,7 @@ class CompiledDetectorSampler(_CompiledSamplerBase):
         use_detector_reference_sample: bool = False,
         use_observable_reference_sample: bool = False,
         postselection_mask: np.ndarray | None = None,
+        observable_expectations: Literal[False] = False,
     ) -> np.ndarray: ...
 
     def sample(
@@ -1121,6 +1151,7 @@ class CompiledDetectorSampler(_CompiledSamplerBase):
         use_detector_reference_sample: bool = False,
         use_observable_reference_sample: bool = False,
         postselection_mask: np.ndarray | None = None,
+        observable_expectations: bool = False,
     ) -> np.ndarray | tuple[np.ndarray, np.ndarray]:
         """Return detector samples from the circuit.
 
@@ -1130,6 +1161,8 @@ class CompiledDetectorSampler(_CompiledSamplerBase):
 
         Args:
             shots: The number of times to sample every detector in the circuit.
+                An empty call (``shots=0``) draws no random numbers, leaving both
+                the sampling stream and the reference-sample stream untouched.
             batch_size: The number of samples to process at once. Defaults to None,
                 which chooses it from the available memory. With
                 ``strategy="active_statevector"`` it bounds the shots a thread
@@ -1166,6 +1199,26 @@ class CompiledDetectorSampler(_CompiledSamplerBase):
                 components; with ``strategy="active_statevector"`` a masked
                 component detector also stops a shot's simulation, while
                 stabilizer-rank components are computed in full.
+            observable_expectations: Defaults to False. When True (requires
+                ``separate_observables=True``, ``bit_packed=False``,
+                ``strategy="active_statevector"``, and ``device`` other than
+                ``"metal"``; ``device="auto"`` runs the call on the CPU in
+                ``float64``), the second element of the returned tuple is a
+                ``float64`` array of shape ``(rows, num_observables)`` giving
+                each shot's expectation of ``(-1)^obs`` conditioned on that
+                shot's sampled trajectory up to the observable's final active
+                measurement (its noise, any earlier sampled quantum
+                measurements along that trajectory, and the component detectors
+                settled before it after eliminating shared pure fair coins).
+                Multi-observable noiseless circuits can therefore vary across
+                shots when earlier random measurements affect later observables,
+                while remaining unbiased. Observable measurements are scheduled
+                after their component's independent detectors whenever that
+                neither increases the component's active width nor drops GPU
+                support; when an observable's final non-coin measurement cannot
+                run strictly after every coin-free detector constraint of its
+                component, its entry falls back to the unbiased sampled
+                ``(-1)^obs`` in ``{-1.0, +1.0}``.
 
         Returns:
             A boolean array of shape ``(rows, num_columns)``, or with
@@ -1174,7 +1227,8 @@ class CompiledDetectorSampler(_CompiledSamplerBase):
             ``postselection_mask``. The columns are the detectors, with the
             observables prepended and/or appended if requested. With
             ``separate_observables``, a ``(detectors, observables)`` tuple of such
-            arrays holding the same shots.
+            arrays holding the same shots (with ``observables`` in ``float64``
+            when ``observable_expectations=True``).
 
         Warns:
             UserWarning: If a masked direct detector is a constant 1, without
@@ -1183,7 +1237,10 @@ class CompiledDetectorSampler(_CompiledSamplerBase):
 
         Raises:
             ValueError: If ``separate_observables`` is combined with
-                ``prepend_observables`` or ``append_observables``.
+                ``prepend_observables`` or ``append_observables``, or if
+                ``observable_expectations=True`` is used without
+                ``separate_observables=True``, with ``bit_packed=True``, with a
+                stabilizer-rank ``strategy``, or with ``device="metal"``.
 
         """
         if separate_observables and (prepend_observables or append_observables):
@@ -1191,6 +1248,25 @@ class CompiledDetectorSampler(_CompiledSamplerBase):
                 "Can't specify separate_observables=True with "
                 "append_observables=True or prepend_observables=True"
             )
+        if observable_expectations:
+            if not separate_observables:
+                raise ValueError(
+                    "observable_expectations=True requires separate_observables=True"
+                )
+            if bit_packed:
+                raise ValueError(
+                    "Can't specify observable_expectations=True with bit_packed=True"
+                )
+            if self._strategy != "active_statevector":
+                raise ValueError(
+                    "observable_expectations=True requires "
+                    f"strategy='active_statevector', got {self._strategy!r}"
+                )
+            if self._device == "metal":
+                raise ValueError(
+                    "observable_expectations=True is not supported with "
+                    "device='metal'; use device='cpu' or device='auto'"
+                )
 
         num_detectors = self._num_detectors
         mask = None
@@ -1220,12 +1296,16 @@ class CompiledDetectorSampler(_CompiledSamplerBase):
                 use_detector_reference_sample,
                 use_observable_reference_sample,
             )
-        columns = _output_columns(
-            num_detectors,
-            num_outputs,
-            prepend=prepend_observables,
-            append=append_observables,
-            separate=separate_observables,
+        columns = (
+            [np.arange(num_detectors)]
+            if observable_expectations
+            else _output_columns(
+                num_detectors,
+                num_outputs,
+                prepend=prepend_observables,
+                append=append_observables,
+                separate=separate_observables,
+            )
         )
         arrays = self._sample_outputs(
             shots,
@@ -1234,6 +1314,7 @@ class CompiledDetectorSampler(_CompiledSamplerBase):
             bit_packed=bit_packed,
             mask=mask,
             referenced=referenced,
+            expectations=observable_expectations,
         )
         return (arrays[0], arrays[1]) if separate_observables else arrays[0]
 
