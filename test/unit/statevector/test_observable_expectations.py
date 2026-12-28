@@ -283,7 +283,7 @@ def test_measurement_sampler_keeps_sample_detectors_false():
     host = shot_sampler(meas_sampler)
     assert host._observables_from is None
     assert host._num_observables == 0
-    assert host.plan(None, expectations=True).programs[0].num_watched == 0
+    assert host.plan(None, expectations=True).expectations == ()
     meas_samples = meas_sampler.sample(500)
     assert meas_samples.shape == (500, 2)
     assert meas_samples.dtype == np.bool_
@@ -375,15 +375,20 @@ def test_default_planning_never_widens_chain_pauli_ops(monkeypatch):
     )
     (component_graph,) = prepared.graph.connected_components()
     monkeypatch.setattr(sv_program, "read_pauli_ops", lambda *_args: chain_ops)
-    planned, comp_layout = sv_program.plan_component(
+    comp = sv_program.compile_statevector_component(
         component_graph,
         tuple(range(n)),
         prepared.layout,
         observables_from=1,
     )
-    assert planned.width == 1
-
-    comp = sv_program.lower(planned, comp_layout)
+    assert comp.width == 1
+    assert comp.expectation_source is not None
+    held = sv_program.plan_held_component(
+        *comp.expectation_source,
+        comp.width,
+        np.arange(n, dtype=np.int64) >= 1,
+    )
+    assert held is None
     program = sampler_module.CompiledProgram(
         components=(comp,),
         direct_f_indices=np.empty(0, dtype=np.int32),
@@ -395,7 +400,8 @@ def test_default_planning_never_widens_chain_pauli_ops(monkeypatch):
     )
     channels = ChannelSampler([], np.zeros((0, 0), dtype=np.uint8), seed=0)
     host = shots_module.ShotSampler(program, channels, 1, np.random.SeedSequence(5))
-    assert host.plan(None, expectations=True).programs[0].num_watched == 0
+    ep_chain = host.plan(None, expectations=True).expectations[0]
+    assert ep_chain is not None and ep_chain.num_watched == 0
     (dets, ev), _ = host.sample(
         4_000, [np.arange(1, dtype=np.int64)], bit_packed=False, expectations=True
     )
@@ -470,30 +476,73 @@ def test_same_width_planning_preserves_gpu_support(monkeypatch):
     base_plan = plan(ops, schedule(ops))
     held_plan = plan(ops, schedule(ops, observables=obs_mask))
     assert base_plan.width == held_plan.width == 2
-    assert sv_program._gpu_supports(sv_program.lower(base_plan, comp_layout)) is True
-    assert sv_program._gpu_supports(sv_program.lower(held_plan, comp_layout)) is False
+    channels = ChannelSampler([], np.zeros((0, 0), dtype=np.uint8), seed=0)
+
+    def _program_for(
+        comp: sv_program.StatevectorComponent,
+    ) -> sampler_module.CompiledProgram:
+        return sampler_module.CompiledProgram(
+            components=(comp,),
+            direct_f_indices=np.empty(0, dtype=np.int32),
+            direct_flips=np.empty(0, dtype=bool),
+            output_order=np.arange(4, dtype=np.int32),
+            output_reindex=None,
+            num_outputs=4,
+            num_detectors=1,
+        )
+
+    base_host = shots_module.ShotSampler(
+        _program_for(sv_program.lower(base_plan, comp_layout)),
+        channels,
+        1,
+        np.random.SeedSequence(0),
+    )
+    held_host = shots_module.ShotSampler(
+        _program_for(sv_program.lower(held_plan, comp_layout)),
+        channels,
+        1,
+        np.random.SeedSequence(0),
+    )
+    assert gpu_tape.supports(base_host.layout) is True
+    assert gpu_tape.supports(held_host.layout) is False
+
+    # Default compilation never runs held scheduling and preserves GPU eligibility.
+    held_calls: list[bool] = []
+    real_schedule = sv_program.schedule
+
+    def tracking_schedule(*args, **kwargs):
+        if kwargs.get("observables") is not None:
+            held_calls.append(True)
+        return real_schedule(*args, **kwargs)
 
     prepared = prepare_graph(
         Circuit(BELL_T_DETECTOR_CONDITIONED), sample_detectors=True
     )
     (component_graph,) = prepared.graph.connected_components()
     monkeypatch.setattr(sv_program, "read_pauli_ops", lambda *_args: ops)
-    chosen, chosen_layout = sv_program.plan_component(
+    monkeypatch.setattr(sv_program, "schedule", tracking_schedule)
+    comp = sv_program.compile_statevector_component(
         component_graph, (0, 1, 2, 3), prepared.layout, observables_from=1
     )
-    comp = sv_program.lower(chosen, chosen_layout)
-    program = sampler_module.CompiledProgram(
-        components=(comp,),
-        direct_f_indices=np.empty(0, dtype=np.int32),
-        direct_flips=np.empty(0, dtype=bool),
-        output_order=np.arange(4, dtype=np.int32),
-        output_reindex=None,
-        num_outputs=4,
-        num_detectors=1,
+    assert held_calls == []
+    assert comp.expectation_source is not None
+
+    host = shots_module.ShotSampler(
+        _program_for(comp), channels, 1, np.random.SeedSequence(0)
     )
-    channels = ChannelSampler([], np.zeros((0, 0), dtype=np.uint8), seed=0)
-    host = shots_module.ShotSampler(program, channels, 1, np.random.SeedSequence(0))
     assert gpu_tape.supports(host.layout) is True
+    assert held_calls == []
+
+    # Uncalled sampler survives pickle before lazy expectation planning runs.
+    restored = pickle.loads(pickle.dumps(host))  # noqa: S301 (trusted round-trip)
+    assert gpu_tape.supports(restored.layout) is True
+    (dets, ev), _ = restored.sample(
+        16, [np.arange(1, dtype=np.int64)], bit_packed=False, expectations=True
+    )
+    assert len(held_calls) >= 1
+    assert dets.shape == (16, 1)
+    assert ev.shape == (16, 3) and ev.dtype == np.float64
+    assert restored._expectation_program is None
 
 
 def test_pure_coin_elimination_and_coin_free_detector_fallback():
@@ -531,9 +580,10 @@ def test_pure_coin_elimination_and_coin_free_detector_fallback():
     host_dzero = shots_module.ShotSampler(
         prog_dzero, channels, 2, np.random.SeedSequence(17)
     )
-    lp_dzero = host_dzero.plan(None, expectations=True).programs[0]
-    assert lp_dzero.obs_watch.tolist() == [-1]
-    assert lp_dzero.num_watched == 0
+    ep_dzero = host_dzero.plan(None, expectations=True).expectations[0]
+    assert ep_dzero is not None
+    assert ep_dzero.obs_watch.tolist() == [-1]
+    assert ep_dzero.num_watched == 0
     (dets_dz, ev_dz), _ = host_dzero.sample(
         128, [np.arange(2, dtype=np.int64)], bit_packed=False, expectations=True
     )
@@ -693,7 +743,19 @@ def test_noisy_circuits_match_sampled_mean_with_lower_variance_and_exact_dets(na
     )
     dets_bit, obs_bit = s_bit.sample(shots, separate_observables=True)
 
-    np.testing.assert_array_equal(dets_ev, dets_bit)
+    host_ev = shot_sampler(s_ev)
+    if host_ev._layout_for(True) is host_ev.layout:
+        np.testing.assert_array_equal(dets_ev, dets_bit)
+    else:
+        # Lazy detector-first scheduling changes action order (and thus RNG
+        # coupling with the default schedule), while preserving the joint
+        # detector distribution.
+        weights = 1 << np.arange(dets_ev.shape[1], dtype=np.int64)
+        n_states = 1 << dets_ev.shape[1]
+        p_ev = np.bincount(dets_ev @ weights, minlength=n_states) / shots
+        p_bit = np.bincount(dets_bit @ weights, minlength=n_states) / shots
+        se = np.sqrt((p_ev * (1.0 - p_ev) + p_bit * (1.0 - p_bit)) / shots)
+        assert np.all(np.abs(p_ev - p_bit) <= 5.0 * np.maximum(se, 1.0 / shots))
     assert ev.dtype == np.float64
     assert ev.shape == obs_bit.shape
     assert np.all((ev >= -1.0 - 1e-12) & (ev <= 1.0 + 1e-12))
@@ -886,7 +948,7 @@ def test_default_sampling_has_zero_watched_overhead_and_preserves_head_budget(
     monkeypatch.setattr(shots_module, "memory_budget", lambda: 1_000)
     host = shots_module.ShotSampler(program, channels, 0, np.random.SeedSequence(83))
     assert host.bytes_per_shot() == 352
-    assert host.plan(None).programs[0].num_watched == 0
+    assert host.plan(None).expectations == ()
     (obs_bits,), _ = host.sample(
         16, [np.arange(num_watched, dtype=np.int64)], bit_packed=False
     )
@@ -897,9 +959,10 @@ def test_default_sampling_has_zero_watched_overhead_and_preserves_head_budget(
     budget = 2 * 2**20
     monkeypatch.setattr(shots_module, "memory_budget", lambda: budget)
     assert host._schedule(4096, None, 4) == (1024, 4)
-    lp_ev = host.plan(None, expectations=True).programs[0]
-    assert lp_ev.num_watched == num_watched
-    extra = 8 * lp_ev.num_watched
+    ep_ev = host.plan(None, expectations=True).expectations[0]
+    assert ep_ev is not None
+    assert ep_ev.num_watched == num_watched
+    extra = 8 * ep_ev.num_watched
     chunk, workers = host._schedule(4096, None, 4, extra_lane_bytes=extra)
     assert (chunk, workers) == (218, 4)
     assert chunk * workers * (host.bytes_per_shot() + extra) <= budget
@@ -1051,9 +1114,12 @@ def test_synthetic_tape_late_coin_dormant_rotation_and_metal_delegation():
     channels = ChannelSampler([], np.zeros((0, 0), dtype=np.uint8), seed=0)
     host = shots_module.ShotSampler(program, channels, 1, np.random.SeedSequence(123))
 
-    assert host.plan(None).programs[0].num_watched == 0
-    lp = host.plan(None, expectations=True).programs[0]
-    assert lp.num_watched == 2
+    assert host.plan(None).expectations == ()
+    plan_ev = host.plan(None, expectations=True)
+    lp = plan_ev.programs[0]
+    ep = plan_ev.expectations[0]
+    assert ep is not None
+    assert ep.num_watched == 2
     words = np.zeros((8, host.layout.num_words), dtype=np.uint64)
     alive = np.ones(8, dtype=bool)
     sv_shared.run_lanes(0, words, alive, 0, np.uint64(1), True, lp, False, 1 << 16, 1)

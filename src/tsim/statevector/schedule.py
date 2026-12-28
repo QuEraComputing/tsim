@@ -136,6 +136,39 @@ class Schedule:
     width: int
 
 
+def _observable_masks(
+    ops: PauliOps, observables: np.ndarray | None, ancestors: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return masks of observable ops, ops depending on them, and independent detectors."""
+    num_ops = ops.num_ops
+    empty = np.zeros(num_ops, dtype=bool)
+    if observables is None or not len(observables):
+        return empty, empty, empty
+    recorded = (ops.kind == MEASUREMENT) & (ops.slot >= 0)
+    obs_mask = np.asarray(observables, dtype=bool)
+    slots = np.maximum(ops.slot, 0)
+    is_observable = recorded & obs_mask[slots]
+    detectors = recorded & ~obs_mask[slots]
+    if not (is_observable.any() and detectors.any()):
+        return is_observable, empty, empty
+    depends_on_obs = is_observable | ancestors[:, is_observable].any(axis=1)
+    return is_observable, depends_on_obs, detectors & ~depends_on_obs
+
+
+def observables_after_detectors(
+    ops: PauliOps, order: np.ndarray, observables: np.ndarray
+) -> bool:
+    """Return whether ``order`` runs every independent detector before every observable."""
+    before = np.triu(anticommutation(ops), 1)
+    ancestors = _ancestors(before)
+    is_observable, _, detectors = _observable_masks(ops, observables, ancestors)
+    if not (is_observable.any() and detectors.any()):
+        return True
+    pos = np.empty(ops.num_ops, dtype=np.int64)
+    pos[order] = np.arange(ops.num_ops)
+    return int(pos[detectors].max()) < int(pos[is_observable].min())
+
+
 def schedule(
     ops: PauliOps,
     defer: bool = False,
@@ -156,21 +189,7 @@ def schedule(
     successors = [np.flatnonzero(before[i]) for i in range(num_ops)]
     waiting = before.sum(axis=0)
     is_measurement = ops.kind == MEASUREMENT
-    recorded = is_measurement & (ops.slot >= 0)
-    if observables is not None and len(observables):
-        obs_mask = np.asarray(observables, dtype=bool)
-        slots = np.maximum(ops.slot, 0)
-        is_observable = recorded & obs_mask[slots]
-        detectors = recorded & ~obs_mask[slots]
-        if is_observable.any() and detectors.any():
-            depends_on_obs = is_observable | ancestors[:, is_observable].any(axis=1)
-            detectors = detectors & ~depends_on_obs
-        else:
-            depends_on_obs = np.zeros(num_ops, dtype=bool)
-            detectors = np.zeros(num_ops, dtype=bool)
-    else:
-        depends_on_obs = np.zeros(num_ops, dtype=bool)
-        detectors = np.zeros(num_ops, dtype=bool)
+    _, depends_on_obs, detectors = _observable_masks(ops, observables, ancestors)
     done = np.zeros(num_ops, dtype=bool)
     group = StabilizerGroup(ops.num_lines)
     order: list[int] = []

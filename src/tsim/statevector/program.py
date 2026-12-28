@@ -18,7 +18,11 @@ from zxparam import Graph
 from tsim.core.params import ParamLayout
 from tsim.statevector.pbc import ComponentLayout, PauliOps, read_pauli_ops
 from tsim.statevector.plan import MeasureActive, MeasureDormant, Plan, Rotate, plan
-from tsim.statevector.schedule import Schedule, schedule
+from tsim.statevector.schedule import (
+    Schedule,
+    observables_after_detectors,
+    schedule,
+)
 
 ROTATE_DIAG = 0
 ROTATE = 1
@@ -79,12 +83,18 @@ class StatevectorComponent:
         output_indices: Global output index of each output slot.
         width: Number of array axes W.
         tape: The actions and outputs.
+        expectation_source: Optional ``(ops, layout)`` kept for a mixed
+            detector/observable component whose default schedule runs an
+            observable before an independent detector, so CPU
+            ``observable_expectations=True`` calls can lazily build a
+            detector-first tape without slowing default compilation or sampling.
 
     """
 
     output_indices: tuple[int, ...]
     width: int
     tape: Tape
+    expectation_source: tuple[PauliOps, ComponentLayout] | None = None
 
     # NOTE: outcome probabilities are normalized by the measured weights, so
     # only drift beyond rounding warns.
@@ -107,53 +117,12 @@ class StatevectorComponent:
         return len(self.output_indices)
 
 
-def _gpu_supports(component: StatevectorComponent) -> bool:
-    """Return whether a GPU executor can run ``component``."""
-    from tsim.noise.channels import WordTables
-    from tsim.statevector.gpu.tape import supports as gpu_supports
-    from tsim.statevector.shared import KeyBasis
-    from tsim.statevector.shots import ShotLayout
-
-    words = max(1, -(-component.num_outputs // 64))
-    empty_b = np.empty(0, dtype=bool)
-    empty_i = np.empty(0, dtype=np.int64)
-    layout = ShotLayout(
-        num_outputs=component.num_outputs,
-        output_words=words,
-        num_words=words,
-        constant=empty_b,
-        direct=empty_b,
-        direct_f=empty_i,
-        components=(component,),
-        keys=(KeyBasis(np.zeros((0, 0), bool), np.zeros((0, 0), bool)),),
-        key_starts=(words,),
-        noise=WordTables(np.zeros(1, np.int64), empty_i, np.empty(0, np.uint64)),
-    )
-    return gpu_supports(layout)
-
-
-def plan_component(
+def _read_and_plan_base(
     component: Graph,
     output_indices: Sequence[int],
     layout: ParamLayout,
-    *,
-    observables_from: int | None = None,
-) -> tuple[Plan, ComponentLayout]:
-    """Read the Pauli ops of one non-direct component, schedule and plan them.
-
-    Args:
-        component: A connected component of the prepared sampling graph.
-        output_indices: Global output index of each of the component's outputs.
-        layout: The prepared graph's parameter layout.
-        observables_from: Global output index from which outputs are observables,
-            scheduled after the component's detectors when that neither widens
-            the plan nor drops GPU support.
-
-    Raises:
-        ValueError: If the component cannot be read as Pauli ops or the
-            plan needs more than ``MAX_WIDTH`` array axes.
-
-    """
+) -> tuple[PauliOps, Plan, Schedule, ComponentLayout]:
+    """Read, schedule and plan one non-direct component with the default schedule."""
     component_layout = ComponentLayout.of(component, output_indices, layout)
     outputs = list(output_indices)
     try:
@@ -170,30 +139,45 @@ def plan_component(
             f"component with outputs {outputs}, more than {MAX_WIDTH}. "
             f"{STABILIZER_RANK_HINT}"
         )
-    base = _best_plan(ops, unheld)
-    observables = (
-        np.asarray(outputs, dtype=np.int64) >= observables_from
-        if observables_from is not None
-        else None
+    base, chosen = _best_plan(ops, unheld)
+    return ops, base, chosen, component_layout
+
+
+def plan_component(
+    component: Graph,
+    output_indices: Sequence[int],
+    layout: ParamLayout,
+) -> tuple[Plan, ComponentLayout]:
+    """Read the Pauli ops of one non-direct component, schedule and plan them.
+
+    Raises:
+        ValueError: If the component cannot be read as Pauli ops or the
+            plan needs more than ``MAX_WIDTH`` array axes.
+
+    """
+    _, planned, _, component_layout = _read_and_plan_base(
+        component, output_indices, layout
     )
-    planned = base
-    if observables is not None and observables.any() and not observables.all():
-        held = schedule(ops, observables=observables)
-        if held.width <= base.width:
-            base_gpu = _gpu_supports(lower(base, component_layout))
-            held_best = _best_plan(ops, held, observables=observables)
-            if not base_gpu or _gpu_supports(lower(held_best, component_layout)):
-                planned = held_best
-            else:
-                held_early = plan(ops, held)
-                if _gpu_supports(lower(held_early, component_layout)):
-                    planned = held_early
     return planned, component_layout
+
+
+def plan_held_component(
+    ops: PauliOps,
+    component_layout: ComponentLayout,
+    max_width: int,
+    observables: np.ndarray,
+) -> StatevectorComponent | None:
+    """Build a detector-first component for CPU expectations if it stays within ``max_width``."""
+    held = schedule(ops, observables=observables)
+    if held.width > max_width:
+        return None
+    planned, _ = _best_plan(ops, held, observables=observables)
+    return lower(planned, component_layout)
 
 
 def _best_plan(
     ops: PauliOps, scheduled: Schedule, *, observables: np.ndarray | None = None
-) -> Plan:
+) -> tuple[Plan, Schedule]:
     """Return the lower-work plan of ``scheduled`` and its deferred counterpart."""
     # NOTE: measurements run as early as they can, which frees axes for later
     # rotations. Where that frees none that a rotation reuses, running them late
@@ -204,8 +188,8 @@ def _best_plan(
     if deferred.width <= scheduled.width:
         later = plan(ops, deferred)
         if _shot_work(later) < _shot_work(planned):
-            return later
-    return planned
+            return later, deferred
+    return planned, scheduled
 
 
 def _shot_work(planned: Plan) -> int:
@@ -299,9 +283,30 @@ def compile_statevector_component(
         output_indices: Global output index of each of the component's outputs.
         layout: The prepared graph's parameter layout.
         observables_from: Global output index from which outputs are observables.
+            Mixed detector/observable components whose default schedule runs an
+            observable before an independent detector retain their Pauli ops so
+            CPU ``observable_expectations=True`` calls can lazily build a
+            detector-first plan without affecting default compilation or sampling.
 
     """
-    planned, component_layout = plan_component(
-        component, output_indices, layout, observables_from=observables_from
+    ops, planned, chosen, component_layout = _read_and_plan_base(
+        component, output_indices, layout
     )
-    return lower(planned, component_layout)
+    expectation_source: tuple[PauliOps, ComponentLayout] | None = None
+    if observables_from is not None:
+        observables = np.asarray(output_indices, dtype=np.int64) >= observables_from
+        if (
+            observables.any()
+            and not observables.all()
+            and not observables_after_detectors(ops, chosen.order, observables)
+        ):
+            expectation_source = (ops, component_layout)
+    compiled = lower(planned, component_layout)
+    if expectation_source is None:
+        return compiled
+    return StatevectorComponent(
+        output_indices=compiled.output_indices,
+        width=compiled.width,
+        tape=compiled.tape,
+        expectation_source=expectation_source,
+    )

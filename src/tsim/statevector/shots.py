@@ -19,7 +19,7 @@ from __future__ import annotations
 import sys
 import threading
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numba
 import numpy as np
@@ -28,8 +28,19 @@ import psutil
 import tsim.statevector.shared as shared
 from tsim.core.types import CompiledProgram
 from tsim.noise.channels import _BLOCK_SHOTS, ChannelSampler, WordTables
-from tsim.statevector.program import STABILIZER_RANK_HINT, StatevectorComponent
-from tsim.statevector.shared import KeyBasis, LaneProgram, key_basis, lane_program
+from tsim.statevector.program import (
+    STABILIZER_RANK_HINT,
+    StatevectorComponent,
+    plan_held_component,
+)
+from tsim.statevector.shared import (
+    ExpectationProgram,
+    KeyBasis,
+    LaneProgram,
+    expectation_program,
+    key_basis,
+    lane_program,
+)
 from tsim.utils.kernels import PARALLEL_WORK, jit, kernel, run_tasks
 
 # NOTE: beyond 2^16 shots a chunk costs memory without sharing more, and below
@@ -138,6 +149,7 @@ class ShotPlan:
     screen: np.ndarray
     programs: tuple[LaneProgram, ...]
     rejected: bool
+    expectations: tuple[ExpectationProgram | None, ...] = ()
 
 
 def shot_plan(
@@ -158,16 +170,24 @@ def shot_plan(
             key,
             key_start,
             postselected[list(component.output_indices)],
-            observables_from=observables_from,
         )
         for component, key, key_start in zip(
             layout.components, layout.keys, layout.key_starts, strict=True
+        )
+    )
+    expectations = (
+        ()
+        if observables_from is None
+        else tuple(
+            expectation_program(component, observables_from)
+            for component in layout.components
         )
     )
     return ShotPlan(
         screen=shared.pack_bits(postselected & layout.direct, words),
         programs=programs,
         rejected=bool(postselected.any()),
+        expectations=expectations,
     )
 
 
@@ -430,6 +450,15 @@ class ShotSampler:
         # NOTE: reference samples draw from their own stream, so that asking for
         # one leaves the samples of a seed alone.
         self._reference_seeds = np.random.default_rng(reference)
+        has_deferred = self._observables_from is not None and any(
+            c.expectation_source is not None for c in self._layout.components
+        )
+        self._expectation_layout: ShotLayout | None = (
+            None if has_deferred else self._layout
+        )
+        self._expectation_program: CompiledProgram | None = (
+            program if has_deferred else None
+        )
         self._plans: dict[tuple[bytes, bool], ShotPlan] = {}
         self._widest = max((c.width for c in self._layout.components), default=0)
         self._direct_tables: WordTables | None = None
@@ -458,17 +487,61 @@ class ShotSampler:
         """Return the shot words' layout."""
         return self._layout
 
+    def _layout_for(self, expectations: bool) -> ShotLayout:
+        """Return the layout for sampling, lazily planning detector-first components."""
+        if not expectations:
+            return self._layout
+        if self._expectation_layout is not None:
+            return self._expectation_layout
+        with self._scratch_lock:
+            if self._expectation_layout is not None:
+                return self._expectation_layout
+            assert self._expectation_program is not None
+            assert self._observables_from is not None
+            rebuilt: list[StatevectorComponent] = []
+            changed = False
+            for component in self._expectation_program.components:
+                assert isinstance(component, StatevectorComponent)
+                if component.expectation_source is not None:
+                    ops, comp_layout = component.expectation_source
+                    observables = (
+                        np.asarray(component.output_indices, dtype=np.int64)
+                        >= self._observables_from
+                    )
+                    held = plan_held_component(
+                        ops, comp_layout, component.width, observables
+                    )
+                    if held is not None:
+                        rebuilt.append(held)
+                        changed = True
+                        continue
+                rebuilt.append(component)
+            if changed:
+                held_program = replace(
+                    self._expectation_program, components=tuple(rebuilt)
+                )
+                self._expectation_layout = shot_layout(held_program, self._channels)
+            else:
+                self._expectation_layout = self._layout
+            self._expectation_program = None
+            return self._expectation_layout
+
+    @staticmethod
+    def _layout_bytes_per_shot(layout: ShotLayout) -> int:
+        """Return the peak memory of one shot for ``layout``."""
+        lane = max(
+            map(shared.lane_bytes, layout.components, layout.keys),
+            default=0,
+        )
+        return 8 * layout.num_words + lane + 32
+
     def bytes_per_shot(self) -> int:
         """Return the peak memory of one shot.
 
         That is its words, its own lane at worst, and 32 bytes for its place in
         the executor's shot lists.
         """
-        lane = max(
-            map(shared.lane_bytes, self._layout.components, self._layout.keys),
-            default=0,
-        )
-        return 8 * self._layout.num_words + lane + 32
+        return self._layout_bytes_per_shot(self._layout)
 
     def plan(self, mask: np.ndarray | None, *, expectations: bool = False) -> ShotPlan:
         """Return the plan for a postselection ``mask``."""
@@ -477,7 +550,7 @@ class ShotSampler:
         if key not in self._plans:
             obs_from = self._observables_from if expectations else None
             self._plans[key] = shot_plan(
-                self._layout,
+                self._layout_for(expectations),
                 self._num_detectors,
                 mask,
                 observables_from=obs_from,
@@ -518,10 +591,11 @@ class ShotSampler:
                 ``(rows, num_observables)``.
 
         """
+        layout = self._layout_for(expectations)
         plan = self.plan(mask, expectations=expectations)
         num_obs = self._num_observables
         extra = num_obs if expectations else 0
-        num_outputs = self._layout.num_outputs
+        num_outputs = layout.num_outputs
 
         def read(words: np.ndarray, ev: np.ndarray | None) -> list[np.ndarray]:
             arrays = [
@@ -542,12 +616,12 @@ class ShotSampler:
             empty_ev = (
                 np.empty((0, num_obs), dtype=np.float64) if expectations else None
             )
-            empty_words = np.empty((0, self._layout.num_words), np.uint64)
+            empty_words = np.empty((0, layout.num_words), np.uint64)
             return own(read(empty_words, empty_ev)), 0.0
-        constant = self._constant(flip)
+        constant = self._constant(flip, layout=layout)
         noise_seeds = self._channels.block_seeds(shots)
         seeds = self._next_seeds(self._seeds)
-        if shots <= self._part_shots(extra):
+        if shots <= self._part_shots(extra, layout=layout):
             words, ev, deviation = self._sample_part(
                 0, shots, noise_seeds, seeds, plan, constant, batch_size, expectations
             )
@@ -569,7 +643,7 @@ class ShotSampler:
         ]
         start, deviation = 0, 0.0
         while start < shots:
-            stop = min(start + self._part_shots(extra), shots)
+            stop = min(start + self._part_shots(extra, layout=layout), shots)
             words, part_ev, part_deviation = self._sample_part(
                 start,
                 stop,
@@ -594,7 +668,7 @@ class ShotSampler:
         if outputs is not None:
             return outputs, deviation
         empty_ev = np.empty((0, num_obs), dtype=np.float64) if expectations else None
-        defaults = read(np.empty((0, self._layout.num_words), np.uint64), empty_ev)
+        defaults = read(np.empty((0, layout.num_words), np.uint64), empty_ev)
         merged = [
             _merge_parts(chunks, default)
             for chunks, default in zip(kept_parts, defaults, strict=True)
@@ -602,14 +676,17 @@ class ShotSampler:
         kept_parts.clear()
         return merged, deviation
 
-    def _part_shots(self, extra_words: int = 0) -> int:
+    def _part_shots(
+        self, extra_words: int = 0, *, layout: ShotLayout | None = None
+    ) -> int:
         """Return the shots of a part: whole noise blocks whose words fit in memory.
 
         That is a quarter of the free memory: half of the sampling budget. At
         least one whole noise block (``_BLOCK_SHOTS``) is always taken so block
         noise seeds stay aligned, even under a smaller budget.
         """
-        per_shot = max(1, self._layout.num_words + extra_words)
+        active = self._layout if layout is None else layout
+        per_shot = max(1, active.num_words + extra_words)
         fits = memory_budget() // (2 * 8 * per_shot)
         return _BLOCK_SHOTS * max(1, fits // _BLOCK_SHOTS)
 
@@ -640,31 +717,35 @@ class ShotSampler:
         call's noise blocks, so ``start`` is a whole number of blocks, and
         ``seeds`` its components.
         """
+        active = self._layout_for(expectations)
         shots = stop - start
-        width = self._layout.output_words
+        width = active.output_words
         num_obs = self._num_observables
         blocks = noise_seeds[start // _BLOCK_SHOTS : -(-stop // _BLOCK_SHOTS)]
-        if shots and not self._layout.components and plan.rejected:
+        if shots and not active.components and plan.rejected:
             words = self._sample_screened(shots, blocks, plan, constant)
             return words, (self._direct_ev(words) if expectations else None), 0.0
-        words = np.empty((shots, self._layout.num_words), dtype=np.uint64)
+        words = np.empty((shots, active.num_words), dtype=np.uint64)
         if shots == 0:
             empty_ev = (
                 np.empty((0, num_obs), dtype=np.float64) if expectations else None
             )
             return words, empty_ev, 0.0
-        self._channels.sample_words(words, self._layout.noise, blocks)
-        if not self._layout.components and not (constant.any() or plan.screen.any()):
+        self._channels.sample_words(words, active.noise, blocks)
+        if not active.components and not (constant.any() or plan.screen.any()):
             # NOTE: direct outputs without constants are their noise bits.
             return words, (self._direct_ev(words) if expectations else None), 0.0
         threads = numba.get_num_threads()
         watched_bytes = (
-            max((8 * lp.num_watched for lp in plan.programs), default=0)
+            max(
+                (8 * ep.num_watched for ep in plan.expectations if ep is not None),
+                default=0,
+            )
             if expectations
             else 0
         )
         chunk, workers = self._schedule(
-            shots, batch_size, threads, extra_lane_bytes=watched_bytes
+            shots, batch_size, threads, extra_lane_bytes=watched_bytes, layout=active
         )
         ev = np.zeros((shots, num_obs), dtype=np.float64) if expectations else None
         direct_cols, direct_bits = self._direct_obs_cols, self._direct_obs_bits
@@ -784,12 +865,15 @@ class ShotSampler:
         outputs = bool_outputs(words, np.arange(self._layout.num_outputs))[0]
         return outputs, self._record(stats)
 
-    def _constant(self, flip: np.ndarray | None) -> np.ndarray:
+    def _constant(
+        self, flip: np.ndarray | None, *, layout: ShotLayout | None = None
+    ) -> np.ndarray:
         """Return the outputs' constants XOR the reference bits ``flip``, as words."""
-        constant = self._layout.constant
+        active = self._layout if layout is None else layout
+        constant = active.constant
         if flip is not None:
             constant = constant ^ flip
-        return shared.pack_bits(constant, self._layout.output_words)
+        return shared.pack_bits(constant, active.output_words)
 
     def _next_seeds(self, stream: np.random.Generator) -> np.ndarray:
         """Return a seed per component for one call, from ``stream``."""
@@ -803,6 +887,7 @@ class ShotSampler:
         threads: int,
         *,
         extra_lane_bytes: int = 0,
+        layout: ShotLayout | None = None,
     ) -> tuple[int, int]:
         """Return the shots of a chunk and how many chunks run at once.
 
@@ -813,7 +898,12 @@ class ShotSampler:
         as there are threads, if they fit in half of the free memory, and
         smaller ones, or fewer, if not.
         """
-        fits = max(1, memory_budget() // (self.bytes_per_shot() + extra_lane_bytes))
+        per_shot = (
+            self.bytes_per_shot()
+            if layout is None or layout is self._layout
+            else self._layout_bytes_per_shot(layout)
+        )
+        fits = max(1, memory_budget() // (per_shot + extra_lane_bytes))
         # NOTE: the least size outweighs a chunk's fixed cost; a wide component's
         # shots do so sooner, so that its small calls still fill every thread.
         least = max(1, min(MIN_CHUNK_SHOTS, PARALLEL_WORK >> self._widest))
@@ -847,11 +937,17 @@ class ShotSampler:
         """
         _screen(rows, constant, plan.screen, alive)
         stats = []
-        for component, program, seed in zip(
-            self._layout.components, plan.programs, seeds, strict=True
+        active = self._layout_for(ev is not None)
+        for idx, (component, program, seed) in enumerate(
+            zip(active.components, plan.programs, seeds, strict=True)
         ):
             if not alive.any():
                 break
+            exp_program = (
+                plan.expectations[idx]
+                if ev is not None and idx < len(plan.expectations)
+                else None
+            )
             stats.append(
                 shared.run_lanes(
                     len(rows) << component.width,
@@ -864,6 +960,7 @@ class ShotSampler:
                     shared._POISON,
                     PARALLEL_WORK,
                     threads,
+                    exp_program,
                     ev,
                 )
             )

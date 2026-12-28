@@ -1212,13 +1212,15 @@ class CompiledDetectorSampler(_CompiledSamplerBase):
                 settled before it after eliminating shared pure fair coins).
                 Multi-observable noiseless circuits can therefore vary across
                 shots when earlier random measurements affect later observables,
-                while remaining unbiased. Observable measurements are scheduled
-                after their component's independent detectors whenever that
-                neither increases the component's active width nor drops GPU
-                support; when an observable's final non-coin measurement cannot
-                run strictly after every coin-free detector constraint of its
-                component, its entry falls back to the unbiased sampled
-                ``(-1)^obs`` in ``{-1.0, +1.0}``.
+                while remaining unbiased. Mixed detector/observable components
+                lazily build a detector-first CPU schedule on the first
+                ``observable_expectations=True`` call whenever that does not
+                increase the component's active width, leaving ordinary
+                ``observable_expectations=False`` compilation, sampling plans,
+                and GPU support unchanged; when an observable's final non-coin
+                measurement cannot run strictly after every coin-free detector
+                constraint of its component, its entry falls back to the
+                unbiased sampled ``(-1)^obs`` in ``{-1.0, +1.0}``.
 
         Returns:
             A boolean array of shape ``(rows, num_columns)``, or with
