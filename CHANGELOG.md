@@ -46,6 +46,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   first call takes 1.1 s instead of 1.8 s. Seeded samples are unchanged.
 
 ### Fixed
+- `Circuit.detector_error_model()` now supports circuits with non-deterministic
+  logical observables (including untouched or distance-1 observables and
+  non-Clifford T-gadget circuits) by using forward fault propagation with
+  `stim.FlipSimulator` when Stim's native error analyzer rejects the circuit,
+  preserving detector-observable gauge correlations and avoiding incorrect
+  logical-fault elimination.
 - The stabilizer-rank strategies (`cat5`, `bss`, `cutting`) sample components
   with a few hundred random output bits. They failed with "a vanishing marginal
   probability distribution" above about 250 qubits, because the probability of

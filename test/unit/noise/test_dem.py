@@ -598,3 +598,212 @@ def test_get_detector_error_model_nondet_obs_classical_feedback():
         """)
     dem = get_detector_error_model(c)
     assert dem.approx_equals(stim.DetectorErrorModel("error(0.05) D0 L0"), atol=1e-12)
+
+
+def test_get_detector_error_model_nondet_obs_preserves_gauge_correlation():
+    """Detector-affecting gauges keep correlated observables; independent ones drop them."""
+    # D0 and L0 share the exact same random measurement -> error(0.5) D0 L0
+    c_corr = stim.Circuit("""
+        H 0
+        M 0
+        DETECTOR rec[-1]
+        OBSERVABLE_INCLUDE(0) rec[-1]
+        """)
+    dem_corr = get_detector_error_model(c_corr)
+    assert str(dem_corr).strip() == "error(0.5) D0 L0"
+
+    # D0 = m0, L0 = m0 ^ m1 with independent random m1 -> D0 and L0 are independent
+    c_indep = stim.Circuit("""
+        H 0 1
+        M 0 1
+        DETECTOR rec[-2]
+        OBSERVABLE_INCLUDE(0) rec[-2] rec[-1]
+        """)
+    dem_indep = get_detector_error_model(c_indep)
+    assert "error(0.5) D0" in str(dem_indep)
+    assert "error(0.5) D0 L0" not in str(dem_indep)
+
+    # D0+L0 correlated gauge alongside solo non-deterministic L1
+    c_mixed = stim.Circuit("""
+        H 0 1
+        M 0 1
+        DETECTOR rec[-2]
+        OBSERVABLE_INCLUDE(0) rec[-2]
+        OBSERVABLE_INCLUDE(1) rec[-1]
+        """)
+    dem_mixed = get_detector_error_model(c_mixed)
+    assert "error(0.5) D0 L0" in str(dem_mixed)
+    assert "logical_observable L1" in str(dem_mixed)
+
+
+def test_get_detector_error_model_nondet_obs_repeated_pauli_mpp_mpad():
+    """Fallback composes repeated Paulis in E, reduces cancelling MPP, and handles MPAD."""
+    # Repeated Pauli factors in E: X0 X0 -> I (no error), X0 Z0 -> Y0 (flips M 0)
+    c_e = stim.Circuit("""
+        R 0
+        H 1
+        E(0.1) X0 X0
+        E(0.2) X0 Z0
+        M 0 1
+        DETECTOR rec[-2]
+        OBSERVABLE_INCLUDE(0) rec[-1]
+        """)
+    dem_e = get_detector_error_model(c_e)
+    assert dem_e.approx_equals(
+        stim.DetectorErrorModel("error(0.2) D0\nlogical_observable L0"), atol=1e-12
+    )
+
+    # Cancelling MPP products: MPP(0.1) X0*X0 flips its record directly;
+    # MPP(0.2) X0*Y1*X0 reduces to Y1 and anticommutes with X1
+    c_mpp = stim.Circuit("""
+        R 0 2
+        RY 1
+        H 2
+        MPP(0.1) X0*X0
+        DETECTOR rec[-1]
+        MPP(0.2) X0*Y1*X0
+        DETECTOR rec[-1]
+        M 2
+        OBSERVABLE_INCLUDE(0) rec[-1]
+        """)
+    dem_mpp = get_detector_error_model(c_mpp)
+    assert dem_mpp.approx_equals(
+        stim.DetectorErrorModel("error(0.1) D0\nerror(0.2) D1\nlogical_observable L0"),
+        atol=1e-12,
+    )
+
+    # Noisy and noiseless MPAD with non-deterministic observable
+    c_mpad = stim.Circuit("""
+        R 0
+        H 1
+        MPAD 0
+        DETECTOR rec[-1]
+        MPAD(0.05) 0 1
+        DETECTOR rec[-2]
+        DETECTOR rec[-1]
+        M 1
+        OBSERVABLE_INCLUDE(0) rec[-1]
+        """)
+    dem_mpad = get_detector_error_model(c_mpad)
+    assert dem_mpad.approx_equals(
+        stim.DetectorErrorModel(
+            "error(0.05) D1\nerror(0.05) D2\ndetector D0\nlogical_observable L0"
+        ),
+        atol=1e-12,
+    )
+
+
+def test_get_detector_error_model_nondet_obs_bounded_batches():
+    """Bounded FlipSimulator batching matches single-batch propagation exactly."""
+    from tsim.noise.dem import _compile_fault_plan, _propagate_faults
+
+    c = stim.Circuit("""
+        R 0 1 2
+        H 2
+        X_ERROR(0.01) 0
+        DEPOLARIZE1(0.02) 0 1
+        CX 0 1
+        M(0.03) 0 1 2
+        DETECTOR rec[-3]
+        DETECTOR rec[-2]
+        OBSERVABLE_INCLUDE(0) rec[-1]
+        """)
+    _, _, _, _, steps, total_lanes = _compile_fault_plan(
+        c.flattened(), approximate_disjoint_errors=False
+    )
+    assert total_lanes > 4
+    single = _propagate_faults(
+        c.num_qubits, steps, total_lanes, max_batch_size=total_lanes
+    )
+    chunked = _propagate_faults(c.num_qubits, steps, total_lanes, max_batch_size=3)
+    assert chunked == single
+
+
+def test_nondeterministic_observable_with_pauli_target_raises():
+    """Pauli targets in OBSERVABLE_INCLUDE must not be misread as rec indices."""
+    stim_circuit = stim.Circuit("""
+        H 0
+        X_ERROR(0.1) 0
+        M 0
+        DETECTOR rec[-1]
+        OBSERVABLE_INCLUDE(0) rec[-1]
+        OBSERVABLE_INCLUDE(1) Z0
+        """)
+    with pytest.raises(ValueError, match="Pauli targets"):
+        get_detector_error_model(stim_circuit, allow_gauge_detectors=True)
+
+    # Deterministic Pauli-target observable still works via Stim's native path.
+    det_circuit = stim.Circuit("""
+        X_ERROR(0.1) 0
+        OBSERVABLE_INCLUDE(0) Z0
+        """)
+    dem = get_detector_error_model(det_circuit)
+    assert _merged_mechanisms(dem) == _merged_mechanisms(
+        det_circuit.detector_error_model()
+    )
+
+
+def test_fault_batching_mixed_herald_mpad_cancelling_mpp():
+    """Batching preserves exact propagation across _HeraldStep, _RecordFlipStep, and partial final batch."""
+    from tsim.noise.dem import _compile_fault_plan, _propagate_faults
+
+    stim_circuit = stim.Circuit("""
+        H 0
+        HERALDED_ERASE(0.05) 0
+        X_ERROR(0.02) 0
+        DEPOLARIZE1(0.03) 0
+        MPAD(0.04) 0
+        MPP(0.03) Z0*Z0
+        M 0
+        DETECTOR rec[-4]
+        DETECTOR rec[-3]
+        DETECTOR rec[-2]
+        OBSERVABLE_INCLUDE(0) rec[-1]
+        """)
+    _, _, _, _, steps, total_lanes = _compile_fault_plan(
+        stim_circuit.flattened(), approximate_disjoint_errors=True
+    )
+    assert total_lanes % 3 != 0  # Ensure a partial final batch.
+    single = _propagate_faults(
+        stim_circuit.num_qubits, steps, total_lanes, max_batch_size=total_lanes
+    )
+    chunked = _propagate_faults(
+        stim_circuit.num_qubits, steps, total_lanes, max_batch_size=3
+    )
+    assert chunked == single
+
+
+def test_nondet_obs_multi_detector_gauge_canonical_rref():
+    """Overlapping detector gauges reduce to canonical detector-first RREF."""
+    # Two independent gauge bits g0 (qubit 0) and g1 (qubit 1):
+    #   D0 = g0 ^ g1, D1 = g1, L0 = g0, L1 = g1
+    # Generators from (g0, g1) are {D0 L0, D0 D1 L1}; regardless of generator order,
+    # complete detector-first RREF must canonicalize both to {D0 L0, D1 L0 L1}.
+    c_order_a = stim.Circuit("""
+        H 0 1
+        M 0 1
+        DETECTOR rec[-2] rec[-1]
+        DETECTOR rec[-1]
+        OBSERVABLE_INCLUDE(0) rec[-2]
+        OBSERVABLE_INCLUDE(1) rec[-1]
+        """)
+    c_order_b = stim.Circuit("""
+        H 1 0
+        M 1 0
+        DETECTOR rec[-1] rec[-2]
+        DETECTOR rec[-2]
+        OBSERVABLE_INCLUDE(0) rec[-1]
+        OBSERVABLE_INCLUDE(1) rec[-2]
+        """)
+    dem_a = get_detector_error_model(c_order_a, allow_gauge_detectors=True)
+    dem_b = get_detector_error_model(c_order_b, allow_gauge_detectors=True)
+
+    mech_a = _merged_mechanisms(dem_a)
+    mech_b = _merged_mechanisms(dem_b)
+    # _merged_mechanisms keys use (is_logical_observable, id).
+    expected = {
+        frozenset([(False, 0), (True, 0)]): pytest.approx(0.5),
+        frozenset([(False, 1), (True, 0), (True, 1)]): pytest.approx(0.5),
+    }
+    assert mech_a == expected
+    assert mech_b == expected

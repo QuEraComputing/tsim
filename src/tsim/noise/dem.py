@@ -85,7 +85,47 @@ class _NoisyMeasStep:
     qubit: int
 
 
-_ReplayStep = _CircuitStep | _PauliStep | _HeraldStep | _NoisyMeasStep
+@dataclass(frozen=True)
+class _RecordFlipStep:
+    lane: int
+
+
+_ReplayStep = _CircuitStep | _PauliStep | _HeraldStep | _NoisyMeasStep | _RecordFlipStep
+
+_FAULT_BATCH_SIZE = 1024
+
+_PAULI_MUL: dict[tuple[str, str], str] = {
+    ("I", "I"): "I",
+    ("I", "X"): "X",
+    ("I", "Y"): "Y",
+    ("I", "Z"): "Z",
+    ("X", "I"): "X",
+    ("X", "X"): "I",
+    ("X", "Y"): "Z",
+    ("X", "Z"): "Y",
+    ("Y", "I"): "Y",
+    ("Y", "X"): "Z",
+    ("Y", "Y"): "I",
+    ("Y", "Z"): "X",
+    ("Z", "I"): "Z",
+    ("Z", "X"): "Y",
+    ("Z", "Y"): "X",
+    ("Z", "Z"): "I",
+}
+
+
+def _reduce_pauli_targets(
+    targets: list[stim.GateTarget],
+) -> tuple[tuple[str, int], ...]:
+    """Multiply repeated per-qubit Pauli factors (ignoring global phase)."""
+    per_qubit: dict[int, str] = {}
+    for t in targets:
+        if t.is_combiner:
+            continue
+        pauli = _pauli_from_target(t)
+        q = t.value
+        per_qubit[q] = _PAULI_MUL[(per_qubit.get(q, "I"), pauli)]
+    return tuple((pauli, q) for q, pauli in per_qubit.items() if pauli != "I")
 
 
 def _xor_prob(p: float, q: float) -> float:
@@ -177,10 +217,18 @@ def _pauli_from_target(target: stim.GateTarget) -> str:
 def _compile_fault_plan(
     flat: stim.Circuit,
     approximate_disjoint_errors: bool | float,
-) -> tuple[stim.Circuit, set[int], list[_ChannelSpec], list[_ReplayStep], int]:
+) -> tuple[
+    stim.Circuit,
+    dict[int, set[int]],
+    int,
+    list[_ChannelSpec],
+    list[_ReplayStep],
+    int,
+]:
     """Compile a flattened circuit into a noiseless detector circuit and replay plan."""
     noiseless_det_only = stim.Circuit()
-    obs_indices: set[int] = set()
+    obs_records: dict[int, set[int]] = {}
+    meas_count = 0
     channels: list[_ChannelSpec] = []
     steps: list[_ReplayStep] = []
     pending_circuit = stim.Circuit()
@@ -215,7 +263,21 @@ def _compile_fault_plan(
 
         if name == "OBSERVABLE_INCLUDE":
             assert len(args) == 1
-            obs_indices.add(int(args[0]))
+            oid = int(args[0])
+            rec_set = obs_records.setdefault(oid, set())
+            for t in targets:
+                if not t.is_measurement_record_target:
+                    raise ValueError(
+                        "OBSERVABLE_INCLUDE with Pauli targets is not supported "
+                        "for non-deterministic observables in Tsim (only "
+                        "measurement record targets like rec[-1] are supported). "
+                        f"Got instruction {str(inst)!r}"
+                    )
+                abs_m = meas_count + t.value
+                if abs_m in rec_set:
+                    rec_set.remove(abs_m)
+                else:
+                    rec_set.add(abs_m)
             pending_circuit.append(inst)
             continue
 
@@ -347,13 +409,12 @@ def _compile_fault_plan(
             corr_remaining = 1.0 - p
             corr_chain_probs = [p]
             corr_chain_has_else = False
-            if p > 0.0:
+            reduced = _reduce_pauli_targets(targets)
+            if p > 0.0 and reduced:
                 flush_circuit()
                 channels.append(_ChannelSpec("independent", lane, (p,)))
                 steps.append(
-                    _PauliStep(
-                        tuple((lane, _pauli_from_target(t), t.value) for t in targets)
-                    )
+                    _PauliStep(tuple((lane, pauli, q) for pauli, q in reduced))
                 )
                 lane += 1
             continue
@@ -364,13 +425,12 @@ def _compile_fault_plan(
             corr_remaining *= 1.0 - cond_p
             corr_chain_probs.append(uncond_p)
             corr_chain_has_else = True
-            if uncond_p > 0.0:
+            reduced = _reduce_pauli_targets(targets)
+            if uncond_p > 0.0 and reduced:
                 flush_circuit()
                 channels.append(_ChannelSpec("independent", lane, (uncond_p,)))
                 steps.append(
-                    _PauliStep(
-                        tuple((lane, _pauli_from_target(t), t.value) for t in targets)
-                    )
+                    _PauliStep(tuple((lane, pauli, q) for pauli, q in reduced))
                 )
                 lane += 1
             continue
@@ -379,6 +439,7 @@ def _compile_fault_plan(
             p = args[0]
             if targets:
                 noiseless_det_only.append("MPAD", [0] * len(targets))
+                meas_count += len(targets)
             if p > 0.0:
                 _check_approximate_disjoint(
                     "HERALDED_ERASE", (p,), approximate_disjoint_errors
@@ -401,6 +462,7 @@ def _compile_fault_plan(
         if name == "HERALDED_PAULI_CHANNEL_1":
             if targets:
                 noiseless_det_only.append("MPAD", [0] * len(targets))
+                meas_count += len(targets)
             active_h = [
                 (pauli, p)
                 for pauli, p in zip(("I", "X", "Y", "Z"), args, strict=True)
@@ -428,8 +490,23 @@ def _compile_fault_plan(
                     steps.append(_HeraldStep(()))
             continue
 
+        if name == "MPAD":
+            noiseless_det_only.append("MPAD", targets)
+            meas_count += len(targets)
+            if args and args[0] > 0.0:
+                flush_circuit()
+                p = args[0]
+                for _ in targets:
+                    channels.append(_ChannelSpec("independent", lane, (p,)))
+                    steps.append(_RecordFlipStep(lane))
+                    lane += 1
+            else:
+                pending_circuit.append("MPAD", targets)
+            continue
+
         if name in _SINGLE_QUBIT_MEAS_ANTICOMMUTE:
             noiseless_det_only.append(name, targets)
+            meas_count += len(targets)
             if args and args[0] > 0.0:
                 flush_circuit()
                 p = args[0]
@@ -451,6 +528,7 @@ def _compile_fault_plan(
 
         if name in _PAIR_MEAS_ANTICOMMUTE:
             noiseless_det_only.append(name, targets)
+            meas_count += len(targets) // 2
             if args and args[0] > 0.0:
                 flush_circuit()
                 p = args[0]
@@ -473,21 +551,29 @@ def _compile_fault_plan(
 
         if name == "MPP":
             noiseless_det_only.append(name, targets)
+            products = _split_mpp_products(targets)
+            meas_count += len(products)
             if args and args[0] > 0.0:
                 flush_circuit()
                 p = args[0]
-                for product in _split_mpp_products(targets):
-                    first = product[0]
-                    pauli = "Z" if first.is_x_target else "X"
+                for product in products:
+                    reduced = _reduce_pauli_targets(product)
                     channels.append(_ChannelSpec("independent", lane, (p,)))
-                    steps.append(
-                        _NoisyMeasStep(
-                            stim.CircuitInstruction("MPP", product),
-                            lane,
-                            pauli,
-                            first.value,
+                    if reduced:
+                        first_pauli, first_qubit = reduced[0]
+                        anti_pauli = "Z" if first_pauli == "X" else "X"
+                        steps.append(
+                            _NoisyMeasStep(
+                                stim.CircuitInstruction("MPP", product),
+                                lane,
+                                anti_pauli,
+                                first_qubit,
+                            )
                         )
-                    )
+                    else:
+                        # Cancelling/identity product (e.g. MPP(p) X0*X0) does not
+                        # disturb any qubit; its readout error flips the record directly.
+                        steps.append(_RecordFlipStep(lane))
                     lane += 1
             else:
                 pending_circuit.append(name, targets)
@@ -499,65 +585,102 @@ def _compile_fault_plan(
             )
 
         noiseless_det_only.append(name, targets, args)
+        meas_count += inst.num_measurements
         pending_circuit.append(inst)
 
     flush_corr_chain()
     flush_circuit()
-    return noiseless_det_only, obs_indices, channels, steps, lane
+    return noiseless_det_only, obs_records, meas_count, channels, steps, lane
 
 
 def _propagate_faults(
     num_qubits: int,
     steps: list[_ReplayStep],
     total_lanes: int,
+    *,
+    max_batch_size: int = _FAULT_BATCH_SIZE,
 ) -> tuple[list[tuple[int, ...]], list[tuple[int, ...]]]:
-    """Run a single forward pass of FlipSimulator injecting one fault per lane."""
+    """Propagate faults in bounded FlipSimulator lane batches.
+
+    Capping the active ``FlipSimulator`` width bounds per-batch lane width
+    (working memory also scales with circuit measurement, detector, and
+    observable counts); returned per-lane symptom lists still scale with
+    ``total_lanes``.
+    """
     if total_lanes == 0:
         return [], []
 
-    sim = stim.FlipSimulator(
-        batch_size=total_lanes,
-        disable_stabilizer_randomization=True,
-        num_qubits=num_qubits,
-    )
-
-    for step in steps:
-        if isinstance(step, _CircuitStep):
-            sim.do(step.circuit)
-        elif isinstance(step, _PauliStep):
-            for lane_idx, pauli, qubit in step.injections:
-                sim.set_pauli_flip(
-                    pauli=pauli, qubit_index=qubit, instance_index=lane_idx
-                )
-        elif isinstance(step, _HeraldStep):
-            herald = np.zeros(total_lanes, dtype=np.bool_)
-            for lane_idx, pauli, qubit in step.flips:
-                herald[lane_idx] = True
-                if pauli != "I":
-                    sim.set_pauli_flip(
-                        pauli=pauli, qubit_index=qubit, instance_index=lane_idx
-                    )
-            sim.append_measurement_flips(herald)
-        else:
-            sim.set_pauli_flip(
-                pauli=step.pauli, qubit_index=step.qubit, instance_index=step.lane
-            )
-            sim.do(step.instruction)
-            sim.set_pauli_flip(
-                pauli="I", qubit_index=step.qubit, instance_index=step.lane
-            )
-
     det_lists: list[list[int]] = [[] for _ in range(total_lanes)]
-    if sim.num_detectors:
-        det_ids, lane_ids = np.nonzero(sim.get_detector_flips())
-        for det_id, lane_id in zip(det_ids.tolist(), lane_ids.tolist(), strict=True):
-            det_lists[lane_id].append(det_id)
-
     obs_lists: list[list[int]] = [[] for _ in range(total_lanes)]
-    if sim.num_observables:
-        obs_ids, lane_ids = np.nonzero(sim.get_observable_flips())
-        for obs_id, lane_id in zip(obs_ids.tolist(), lane_ids.tolist(), strict=True):
-            obs_lists[lane_id].append(obs_id)
+
+    for batch_start in range(0, total_lanes, max_batch_size):
+        batch_end = min(total_lanes, batch_start + max_batch_size)
+        batch_size = batch_end - batch_start
+        sim = stim.FlipSimulator(
+            batch_size=batch_size,
+            disable_stabilizer_randomization=True,
+            num_qubits=num_qubits,
+        )
+
+        for step in steps:
+            if isinstance(step, _CircuitStep):
+                sim.do(step.circuit)
+            elif isinstance(step, _PauliStep):
+                for lane_idx, pauli, qubit in step.injections:
+                    if batch_start <= lane_idx < batch_end:
+                        sim.set_pauli_flip(
+                            pauli=pauli,
+                            qubit_index=qubit,
+                            instance_index=lane_idx - batch_start,
+                        )
+            elif isinstance(step, _HeraldStep):
+                herald = np.zeros(batch_size, dtype=np.bool_)
+                for lane_idx, pauli, qubit in step.flips:
+                    if batch_start <= lane_idx < batch_end:
+                        local_idx = lane_idx - batch_start
+                        herald[local_idx] = True
+                        if pauli != "I":
+                            sim.set_pauli_flip(
+                                pauli=pauli,
+                                qubit_index=qubit,
+                                instance_index=local_idx,
+                            )
+                sim.append_measurement_flips(herald)
+            elif isinstance(step, _RecordFlipStep):
+                flips = np.zeros(batch_size, dtype=np.bool_)
+                if batch_start <= step.lane < batch_end:
+                    flips[step.lane - batch_start] = True
+                sim.append_measurement_flips(flips)
+            else:
+                in_batch = batch_start <= step.lane < batch_end
+                local_idx = step.lane - batch_start
+                if in_batch:
+                    sim.set_pauli_flip(
+                        pauli=step.pauli,
+                        qubit_index=step.qubit,
+                        instance_index=local_idx,
+                    )
+                sim.do(step.instruction)
+                if in_batch:
+                    sim.set_pauli_flip(
+                        pauli="I",
+                        qubit_index=step.qubit,
+                        instance_index=local_idx,
+                    )
+
+        if sim.num_detectors:
+            det_ids, lane_ids = np.nonzero(sim.get_detector_flips())
+            for det_id, lane_id in zip(
+                det_ids.tolist(), lane_ids.tolist(), strict=True
+            ):
+                det_lists[batch_start + lane_id].append(det_id)
+
+        if sim.num_observables:
+            obs_ids, lane_ids = np.nonzero(sim.get_observable_flips())
+            for obs_id, lane_id in zip(
+                obs_ids.tolist(), lane_ids.tolist(), strict=True
+            ):
+                obs_lists[batch_start + lane_id].append(obs_id)
 
     return (
         [tuple(ds) for ds in det_lists],
@@ -572,36 +695,109 @@ def _dem_with_nondeterministic_observables(
 ) -> stim.DetectorErrorModel:
     """Compute exact DEM via forward fault propagation when observables are non-deterministic."""
     flat = stim_circuit.flattened()
-    noiseless_det_only, obs_indices, channels, steps, total_lanes = _compile_fault_plan(
+    (
+        noiseless_det_only,
+        obs_records,
+        meas_count,
+        channels,
+        steps,
+        total_lanes,
+    ) = _compile_fault_plan(
         flat,
         approximate_disjoint_errors=approximate_disjoint_errors,
     )
+    obs_indices = set(obs_records)
 
-    # Extract gauge detector errors (error(0.5) D...) and detector coordinates
-    # from the noiseless detector-only circuit.
-    base_dem = noiseless_det_only.detector_error_model(
+    # Extract detector-affecting gauge mechanisms (preserving correlated observable
+    # targets such as `H 0; M 0; DETECTOR rec[-1]; OBSERVABLE_INCLUDE(0) rec[-1]`)
+    # by appending one temporary detector per logical observable to the noiseless
+    # circuit, reducing its gauge basis over F_2, and dropping logical-only gauges.
+    num_det = noiseless_det_only.num_detectors
+    sorted_obs = sorted(obs_records)
+    noiseless_with_obs = noiseless_det_only.copy()
+    for oid in sorted_obs:
+        recs = [
+            stim.target_rec(abs_m - meas_count) for abs_m in sorted(obs_records[oid])
+        ]
+        noiseless_with_obs.append("DETECTOR", recs)
+
+    base_dem = noiseless_with_obs.detector_error_model(
         allow_gauge_detectors=True,
         flatten_loops=True,
     )
 
     merged_errors: dict[_Symptom, float] = {}
     det_coords: dict[int, list[float]] = {}
+    raw_gauges: list[tuple[set[int], set[int]]] = []
     for inst in base_dem.flattened():
         assert isinstance(inst, stim.DemInstruction)
         if inst.type == "error":
-            dets = tuple(
-                sorted(
-                    t.val
-                    for t in inst.targets_copy()
-                    if isinstance(t, stim.DemTarget) and t.is_relative_detector_id()
-                )
-            )
-            _add_independent_error(merged_errors, (dets, ()), inst.args_copy()[0])
+            dets_set: set[int] = set()
+            obs_set: set[int] = set()
+            for t in inst.targets_copy():
+                if isinstance(t, stim.DemTarget) and t.is_relative_detector_id():
+                    if t.val < num_det:
+                        dets_set.add(t.val)
+                    else:
+                        obs_set.add(sorted_obs[t.val - num_det])
+            raw_gauges.append((dets_set, obs_set))
         elif inst.type == "detector":
             coords = inst.args_copy()
             for t in inst.targets_copy():
-                if isinstance(t, stim.DemTarget) and t.is_relative_detector_id():
+                if (
+                    isinstance(t, stim.DemTarget)
+                    and t.is_relative_detector_id()
+                    and t.val < num_det
+                ):
                     det_coords[t.val] = coords
+
+    # Reduce gauge rows over F_2 with detector pivots first, then observable pivots:
+    # observable-only pivot rows reduce away independent observable randomness from
+    # detector-affecting rows, and are then discarded so logical-only gauges are omitted.
+    det_pivots: dict[int, tuple[set[int], set[int]]] = {}
+    obs_pivots: dict[int, set[int]] = {}
+    for dets_set, obs_set in raw_gauges:
+        d_row = set(dets_set)
+        o_row = set(obs_set)
+        while d_row:
+            pivot = min(d_row)
+            if pivot not in det_pivots:
+                det_pivots[pivot] = (d_row, o_row)
+                break
+            p_d, p_o = det_pivots[pivot]
+            d_row ^= p_d
+            o_row ^= p_o
+        else:
+            while o_row:
+                opivot = min(o_row)
+                if opivot not in obs_pivots:
+                    obs_pivots[opivot] = o_row
+                    break
+                o_row ^= obs_pivots[opivot]
+
+    # Complete detector-first RREF over F_2: back-substitute detector pivots in
+    # descending order so each earlier detector row eliminates later detector
+    # pivots, then back-substitute logical-only gauges out of each row.
+    det_keys = sorted(det_pivots)
+    for idx in range(len(det_keys) - 1, -1, -1):
+        dpivot = det_keys[idx]
+        d_piv, o_piv = det_pivots[dpivot]
+        for earlier in det_keys[:idx]:
+            d_row, o_row = det_pivots[earlier]
+            if dpivot in d_row:
+                d_row ^= d_piv
+                o_row ^= o_piv
+
+    for pivot in det_keys:
+        d_row, o_row = det_pivots[pivot]
+        for opivot in sorted(obs_pivots):
+            if opivot in o_row:
+                o_row ^= obs_pivots[opivot]
+        _add_independent_error(
+            merged_errors,
+            (tuple(sorted(d_row)), tuple(sorted(o_row))),
+            0.5,
+        )
 
     det_flips, obs_flips = _propagate_faults(flat.num_qubits, steps, total_lanes)
 
