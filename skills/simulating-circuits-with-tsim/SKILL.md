@@ -349,7 +349,7 @@ Tsim results:
 |---|---|
 | `strategy='active_statevector' needs N active qubits ... more than 30` | Width too large; see "Which circuits Tsim can simulate" |
 | `... bytes per shot ... more than half of the available memory` | Width too large for this machine's RAM |
-| `non-deterministic observables` or `The number of observables changed` (from `detector_error_model`) | An observable is random without noise; no flag fixes this. Make it deterministic (for a magic state, see the fidelity measurement in qec-experiments.md) |
+| `non-deterministic observables` (from `detector_error_model(decompose_errors=True)` or with `allow_non_deterministic_observables=False`) | An observable is random without noise. Undecomposed `detector_error_model()` supports this by default (`allow_non_deterministic_observables=True`); with `decompose_errors=True`, observables must be deterministic (for a magic state, see the fidelity measurement in qec-experiments.md) |
 | `non-deterministic detectors` (from `detector_error_model(decompose_errors=True)`) | Pass `allow_gauge_detectors=True` as well |
 | `Malformed parametric tag` | Angles are in units of π: write `R_X(0.25) 0` or `I[R_X(0.25)] 0` |
 | `'Circuit' object has no attribute ...` | A Stim method; call it on `c.stim_circuit` |

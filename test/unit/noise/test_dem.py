@@ -864,3 +864,155 @@ def test_nondet_obs_large_sparse_independent_gauges():
     last_targets = errors[-1].targets_copy()
     assert stim.target_relative_detector_id(rounds - 1) in last_targets
     assert stim.target_logical_observable_id(0) in last_targets
+
+
+def test_nondet_obs_zero_eigenvalue_pauli_channel_1_exact():
+    """Feasible zero-eigenvalue PAULI_CHANNEL_1 channels decompose exactly without approximation."""
+    from tsim.noise.dem import (
+        _dem_with_nondeterministic_observables,
+        _exact_pauli_channel_1_probs,
+    )
+
+    def _syndrome_dist(dem: stim.DetectorErrorModel) -> dict[int, float]:
+        dist: dict[int, float] = {0: 1.0}
+        for inst in dem.flattened():
+            if isinstance(inst, stim.DemInstruction) and inst.type == "error":
+                p = inst.args_copy()[0]
+                mask = 0
+                for t in inst.targets_copy():
+                    if isinstance(t, stim.DemTarget) and t.is_relative_detector_id():
+                        mask |= 1 << t.val
+                nxt: dict[int, float] = {}
+                for state, prob in dist.items():
+                    nxt[state] = nxt.get(state, 0.0) + prob * (1.0 - p)
+                    nxt[state ^ mask] = nxt.get(state ^ mask, 0.0) + prob * p
+                dist = nxt
+        return dist
+
+    # All-zero eigenvalues: PAULI_CHANNEL_1(0.25, 0.25, 0.25) == DEPOLARIZE1(0.75).
+    c_depol = stim.Circuit("""
+        H 0
+        CX 0 1
+        PAULI_CHANNEL_1(0.25, 0.25, 0.25) 0
+        MXX 0 1
+        MZZ 0 1
+        DETECTOR rec[-2]
+        DETECTOR rec[-1]
+        H 2
+        M 2
+        OBSERVABLE_INCLUDE(0) rec[-1]
+        """)
+    dem_depol = get_detector_error_model(c_depol, approximate_disjoint_errors=False)
+    ref_det = stim.Circuit("""
+        H 0
+        CX 0 1
+        DEPOLARIZE1(0.75) 0
+        MXX 0 1
+        MZZ 0 1
+        DETECTOR rec[-2]
+        DETECTOR rec[-1]
+        """).detector_error_model()
+    assert _merged_mechanisms(dem_depol) == _merged_mechanisms(ref_det)
+
+    probs = [
+        inst.args_copy()[0]
+        for inst in dem_depol.flattened()
+        if isinstance(inst, stim.DemInstruction) and inst.type == "error"
+    ]
+    assert len(probs) == 3
+    assert all(p == pytest.approx(0.5) for p in probs)
+
+    # Two zero eigenvalues, one positive: verify end-to-end vs Stim for channels Stim
+    # natively decomposes, including single-axis 0.5 boundaries on all three axes.
+    for px, py, pz in (
+        (0.05, 0.05, 0.45),
+        (0.5, 0.0, 0.0),
+        (0.0, 0.5, 0.0),
+        (0.0, 0.0, 0.5),
+    ):
+        c_two_zero = stim.Circuit(f"""
+            H 0
+            CX 0 1
+            PAULI_CHANNEL_1({px}, {py}, {pz}) 0
+            MXX 0 1
+            MZZ 0 1
+            DETECTOR rec[-2]
+            DETECTOR rec[-1]
+            H 2
+            M 2
+            OBSERVABLE_INCLUDE(0) rec[-1]
+            """)
+        dem_two_zero = get_detector_error_model(
+            c_two_zero, approximate_disjoint_errors=False
+        )
+        ref_two_zero = stim.Circuit(f"""
+            H 0
+            CX 0 1
+            PAULI_CHANNEL_1({px}, {py}, {pz}) 0
+            MXX 0 1
+            MZZ 0 1
+            DETECTOR rec[-2]
+            DETECTOR rec[-1]
+            """).detector_error_model()
+        assert _merged_mechanisms(dem_two_zero) == pytest.approx(
+            _merged_mechanisms(ref_two_zero)
+        )
+        dist = _syndrome_dist(dem_two_zero)
+        # I -> 00, Z -> 01 (XX flips), X -> 10 (ZZ flips), Y -> 11 (both flip)
+        assert dist.get(0b00, 0.0) == pytest.approx(1.0 - px - py - pz)
+        assert dist.get(0b01, 0.0) == pytest.approx(pz)
+        assert dist.get(0b10, 0.0) == pytest.approx(px)
+        assert dist.get(0b11, 0.0) == pytest.approx(py)
+
+    # All three two-zero axis permutations in the direct fault-propagation path
+    # (Stim's native fast path rejects X/Y-dominant (0.45, 0.05, 0.05) before seeing
+    # later non-deterministic observables, so test all three axes directly as well).
+    for px, py, pz in (
+        (0.45, 0.05, 0.05),
+        (0.05, 0.45, 0.05),
+        (0.05, 0.05, 0.45),
+    ):
+        c_perm = stim.Circuit(f"""
+            H 0
+            CX 0 1
+            PAULI_CHANNEL_1({px}, {py}, {pz}) 0
+            MXX 0 1
+            MZZ 0 1
+            DETECTOR rec[-2]
+            DETECTOR rec[-1]
+            H 2
+            M 2
+            OBSERVABLE_INCLUDE(0) rec[-1]
+            """)
+        dem_perm = _dem_with_nondeterministic_observables(
+            c_perm, approximate_disjoint_errors=False
+        )
+        dist = _syndrome_dist(dem_perm)
+        assert dist.get(0b00, 0.0) == pytest.approx(1.0 - px - py - pz)
+        assert dist.get(0b01, 0.0) == pytest.approx(pz)
+        assert dist.get(0b10, 0.0) == pytest.approx(px)
+        assert dist.get(0b11, 0.0) == pytest.approx(py)
+
+    # Near-eps feasible channel: lx=1.5e-15, ly=1.0e-15, lz=0.5 (all positive,
+    # feasible with rx=1/3, ry=0.75, rz=3e-30) must not be spuriously rejected.
+    near_eps = _exact_pauli_channel_1_probs(
+        0.125 + 1.25e-16, 0.125 - 1.25e-16, 0.375 - 6.25e-16
+    )
+    assert near_eps is not None
+    assert all(0.0 <= p <= 0.5 for p in near_eps)
+
+    # Exactly one zero eigenvalue: (0.25, 0.25, 0.0) => lx=0.5, ly=0.5, lz=0 is infeasible.
+    c_one_zero = stim.Circuit("""
+        H 0
+        CX 0 1
+        PAULI_CHANNEL_1(0.25, 0.25, 0.0) 0
+        MXX 0 1
+        MZZ 0 1
+        DETECTOR rec[-2]
+        DETECTOR rec[-1]
+        H 2
+        M 2
+        OBSERVABLE_INCLUDE(0) rec[-1]
+        """)
+    with pytest.raises(ValueError, match="approximate_disjoint_errors"):
+        get_detector_error_model(c_one_zero, approximate_disjoint_errors=False)

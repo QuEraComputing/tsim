@@ -171,13 +171,35 @@ def _exact_pauli_channel_1_probs(
     lx = 1.0 - 2.0 * (py + pz)
     ly = 1.0 - 2.0 * (px + pz)
     lz = 1.0 - 2.0 * (px + py)
+    eps = 1e-15
+    if lx < -eps or ly < -eps or lz < -eps:
+        return None
+
+    zx = lx <= eps
+    zy = ly <= eps
+    zz = lz <= eps
+    zero_count = int(zx) + int(zy) + int(zz)
+    if zero_count == 3:
+        # Exact fully depolarizing channel: PAULI_CHANNEL_1(0.25, 0.25, 0.25) == DEPOLARIZE1(0.75).
+        return (0.5, 0.5, 0.5)
+    if zero_count == 2:
+        # Two zero eigenvalues and one positive eigenvalue lambda > 0:
+        # setting the corresponding axis rate to 0.5 and the other two symmetrically to
+        # (1 - sqrt(lambda)) / 2 reproduces the exact disjoint distribution.
+        if not zx:
+            q = 0.5 * (1.0 - math.sqrt(min(1.0, lx)))
+            return (0.5, q, q)
+        if not zy:
+            q = 0.5 * (1.0 - math.sqrt(min(1.0, ly)))
+            return (q, 0.5, q)
+        q = 0.5 * (1.0 - math.sqrt(min(1.0, lz)))
+        return (q, q, 0.5)
     if lx <= 0.0 or ly <= 0.0 or lz <= 0.0:
         return None
 
     rx = (ly * lz) / lx
     ry = (lx * lz) / ly
     rz = (lx * ly) / lz
-    eps = 1e-15
     if rx > 1.0 + eps or ry > 1.0 + eps or rz > 1.0 + eps:
         return None
 
