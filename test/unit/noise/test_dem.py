@@ -102,17 +102,16 @@ def test_get_detector_error_model_no_errors():
 
 
 def test_get_detector_error_model_with_logical_observables():
-    with pytest.raises(
-        ValueError, match=r"The number of observables changed after conversion\."
-    ):
-        c = stim.Circuit("""
-            R 0
-            H 0
-            X_ERROR(0.01) 0
-            M 0
-            OBSERVABLE_INCLUDE(0) rec[-1]
-            """)
-        get_detector_error_model(c)
+    """Distance-1 circuit with a non-deterministic observable preserves the logical error."""
+    c = stim.Circuit("""
+        R 0
+        H 0
+        X_ERROR(0.01) 0
+        M 0
+        OBSERVABLE_INCLUDE(0) rec[-1]
+        """)
+    dem = get_detector_error_model(c)
+    assert dem.approx_equals(stim.DetectorErrorModel("error(0.01) L0"), atol=1e-12)
 
 
 def test_get_detector_error_model_with_mpp_single_product():
@@ -270,14 +269,7 @@ def test_get_detector_error_model_with_heralded_pauli_channel_1():
 
 
 def test_get_detector_error_model_mpp_measurement_counting():
-    """Test correct measurement counting for MPP vs regular M measurements.
-
-    This test verifies that rec indices are correctly adjusted when MPP instructions
-    produce multiple measurements. The circuit has a non-deterministic observable
-    (Z2*Z3 measured on |++⟩ state), which should raise a ValueError because Stim
-    interprets it as a gauge and eliminates it.
-    """
-    # Circuit with MPP producing 2 measurements + M producing 2 measurements
+    """Untouched non-deterministic MPP observable Z2*Z3 is preserved in the DEM."""
     c = stim.Circuit("""
         R 0 1 2 3
         H 0 1 2 3
@@ -287,14 +279,13 @@ def test_get_detector_error_model_mpp_measurement_counting():
         OBSERVABLE_INCLUDE(0) rec[-3]
         DETECTOR rec[-4] rec[-2] rec[-1]
         """)
-    # MPP Z0*Z1 Z2*Z3 produces 2 measurements: rec[-4] and rec[-3] (before M)
-    # M 0 1 produces 2 measurements: rec[-2] and rec[-1]
-    # OBSERVABLE_INCLUDE(0) rec[-3] refers to the Z2*Z3 measurement
-    # Since the observable is non-deterministic (gauge), it gets eliminated
-    with pytest.raises(
-        ValueError, match=r"The number of observables changed after conversion\."
-    ):
-        get_detector_error_model(c)
+    dem = get_detector_error_model(c)
+    assert dem.num_detectors == 1
+    assert dem.num_observables == 1
+    assert dem.approx_equals(
+        stim.DetectorErrorModel("detector D0\nlogical_observable L0"),
+        atol=1e-12,
+    )
 
 
 def _errors(dem: stim.DetectorErrorModel) -> list[tuple[float, list[stim.DemTarget]]]:
@@ -384,3 +375,226 @@ def test_get_detector_error_model_decompose_errors_needs_deterministic_observabl
         """)
     with pytest.raises(ValueError, match="non-deterministic observables"):
         get_detector_error_model(c, decompose_errors=True)
+
+
+def test_get_detector_error_model_nondeterministic_observable_untouched():
+    """Issue #269: untouched non-deterministic observables must not raise ValueError."""
+    # Noiseless random observable.
+    c1 = stim.Circuit("H 0\nM 0\nOBSERVABLE_INCLUDE(0) rec[-1]")
+    dem1 = get_detector_error_model(c1)
+    assert dem1.num_observables == 1
+    assert str(dem1) == "logical_observable L0"
+
+    # Noise elsewhere in the circuit that does not flip L0.
+    c2 = stim.Circuit(
+        "H 0\nX_ERROR(0.01) 1\nM 0 1\nDETECTOR rec[-1]\nOBSERVABLE_INCLUDE(0) rec[-2]"
+    )
+    dem2 = get_detector_error_model(c2)
+    assert dem2.num_detectors == 1
+    assert dem2.num_observables == 1
+    assert dem2.approx_equals(
+        stim.DetectorErrorModel("error(0.01) D0\nlogical_observable L0"),
+        atol=1e-12,
+    )
+
+
+def test_get_detector_error_model_t_gadget_observable_attribution():
+    """Issue #269 comment: two non-deterministic observables must not misattribute flips."""
+    from tsim import Circuit
+
+    program = """
+        RX 0 2
+        Z_ERROR(0.1) 0
+        R 1
+        H 1
+        T 1
+        CX 0 1 2 1
+        M 1
+        OBSERVABLE_INCLUDE(0) rec[-1]
+        Z_ERROR(0.01) 0
+        MX 0 2
+        DETECTOR rec[-1] rec[-2]
+        OBSERVABLE_INCLUDE(1) rec[-2]
+    """
+    circuit = Circuit(program)
+    dem = circuit.detector_error_model()
+    expected_p = 0.1 + 0.01 - 2 * 0.1 * 0.01
+    assert dem.num_detectors == 1
+    assert dem.num_observables == 2
+    assert dem.approx_equals(
+        stim.DetectorErrorModel(f"error({expected_p}) D0 L1\nlogical_observable L0"),
+        atol=1e-12,
+    )
+
+
+def test_get_detector_error_model_solo_nondet_obs_before_reset():
+    """Error before a reset that randomizes a single observable still records the flip."""
+    c = stim.Circuit("""
+        RX 0 2
+        Z_ERROR(0.1) 0
+        R 1
+        H 1
+        S 1
+        CX 0 1 2 1
+        M 1
+        MX 0 2
+        DETECTOR rec[-1] rec[-2]
+        OBSERVABLE_INCLUDE(0) rec[-2]
+        """)
+    dem = get_detector_error_model(c)
+    assert dem.approx_equals(stim.DetectorErrorModel("error(0.1) D0 L0"), atol=1e-12)
+
+
+def test_get_detector_error_model_sparse_nondeterministic_observables():
+    """Sparse non-deterministic observable indices keep exact num_observables."""
+    c = stim.Circuit("""
+        H 0 1 2
+        X_ERROR(0.05) 1
+        M 0 1 2
+        OBSERVABLE_INCLUDE(0) rec[-3]
+        OBSERVABLE_INCLUDE(2) rec[-2]
+        OBSERVABLE_INCLUDE(4) rec[-1]
+        """)
+    dem = get_detector_error_model(c)
+    assert dem.num_observables == 5
+    assert dem.approx_equals(
+        stim.DetectorErrorModel(
+            "error(0.05) L2\nlogical_observable L0\nlogical_observable L4"
+        ),
+        atol=1e-12,
+    )
+
+
+def test_get_detector_error_model_nondet_obs_preserves_coords_and_repeat():
+    """Detector coordinates and SHIFT_COORDS are preserved with non-deterministic observables."""
+    c = stim.Circuit("""
+        H 2
+        R 0 1
+        REPEAT 2 {
+            X_ERROR(0.02) 0
+            M 0
+            DETECTOR(1, 2) rec[-1]
+            SHIFT_COORDS(0, 10)
+            R 0
+        }
+        M 2
+        OBSERVABLE_INCLUDE(0) rec[-1]
+        """)
+    dem = get_detector_error_model(c)
+    assert dem.num_detectors == 2
+    assert dem.num_observables == 1
+    assert dem.approx_equals(
+        stim.DetectorErrorModel("""
+            error(0.02) D0
+            error(0.02) D1
+            detector(1, 2) D0
+            detector(1, 12) D1
+            logical_observable L0
+            """),
+        atol=1e-12,
+    )
+
+
+def test_get_detector_error_model_nondet_obs_all_noise_channels():
+    """Exact equivalence to Stim across every noise channel on the forward-propagation path."""
+    from tsim.noise.dem import _dem_with_nondeterministic_observables
+
+    # Fully deterministic circuit exercising every Stim noise channel type.
+    det_circuit = stim.Circuit("""
+        R 0 1 2 3 4 7 8
+        RX 5 6
+        H 0 1
+        CX 0 2 1 3
+        X_ERROR(0.01) 0
+        Y_ERROR(0.02) 1
+        Z_ERROR(0.03) 2
+        I_ERROR(0.1) 0
+        II_ERROR(0.1) 0 1
+        DEPOLARIZE1(0.09) 0
+        DEPOLARIZE2(0.075) 0 1
+        PAULI_CHANNEL_1(0.01, 0.02, 0.03) 2
+        PAULI_CHANNEL_1(0.01, 0.02, 0.0) 3
+        PAULI_CHANNEL_2(0.001, 0.002, 0.003, 0.004, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0.005) 0 1
+        E(0.04) X0 Z1
+        ELSE_CORRELATED_ERROR(0.05) Y2
+        HERALDED_ERASE(0.04) 4
+        DETECTOR rec[-1]
+        HERALDED_PAULI_CHANNEL_1(0.005, 0.01, 0.015, 0.02) 4
+        DETECTOR rec[-1]
+        Z_ERROR(0.02) 5
+        X_ERROR(0.015) 7
+        CX 0 2 1 3
+        H 0 1
+        M(0.01) 0 !1
+        MR(0.02) 2
+        M(0.015) 3 4
+        MXX(0.03) 5 6
+        MPP(0.025) X5*X6 !Z7*Z8
+        DETECTOR rec[-8]
+        DETECTOR rec[-7]
+        DETECTOR rec[-6]
+        DETECTOR rec[-5]
+        DETECTOR rec[-4]
+        DETECTOR rec[-3]
+        DETECTOR rec[-2]
+        DETECTOR rec[-1]
+        OBSERVABLE_INCLUDE(0) rec[-8]
+        OBSERVABLE_INCLUDE(1) rec[-2]
+        """)
+
+    expected = det_circuit.detector_error_model(
+        approximate_disjoint_errors=True,
+        flatten_loops=True,
+    )
+    actual = _dem_with_nondeterministic_observables(
+        det_circuit,
+        approximate_disjoint_errors=True,
+    )
+    assert actual.approx_equals(expected, atol=1e-12)
+
+
+def test_get_detector_error_model_nondet_obs_disjoint_validation():
+    """approximate_disjoint_errors and over-mixing validation still hold on fallback path."""
+    c_pc1 = stim.Circuit("""
+        H 1
+        R 0
+        PAULI_CHANNEL_1(0.01, 0.02, 0.0) 0
+        M 0 1
+        DETECTOR rec[-2]
+        OBSERVABLE_INCLUDE(0) rec[-1]
+        """)
+    with pytest.raises(ValueError, match="approximate_disjoint_errors"):
+        get_detector_error_model(c_pc1, approximate_disjoint_errors=False)
+    with pytest.raises(ValueError, match="threshold"):
+        get_detector_error_model(c_pc1, approximate_disjoint_errors=0.015)
+    dem_ok = get_detector_error_model(c_pc1, approximate_disjoint_errors=0.05)
+    assert dem_ok.approx_equals(
+        stim.DetectorErrorModel("error(0.03) D0\nlogical_observable L0"),
+        atol=1e-12,
+    )
+
+    c_overmix = stim.Circuit("""
+        H 1
+        R 0
+        DEPOLARIZE1(0.8) 0
+        M 0 1
+        DETECTOR rec[-2]
+        OBSERVABLE_INCLUDE(0) rec[-1]
+        """)
+    with pytest.raises(ValueError, match="over-mixing DEPOLARIZE1"):
+        get_detector_error_model(c_overmix)
+
+
+def test_get_detector_error_model_nondet_obs_classical_feedback():
+    """Classical feedback (CX rec[-1] q) propagates measurement flips accurately."""
+    c = stim.Circuit("""
+        H 1
+        R 0
+        M(0.05) 0
+        CX rec[-1] 1
+        M 1
+        DETECTOR rec[-2]
+        OBSERVABLE_INCLUDE(0) rec[-1]
+        """)
+    dem = get_detector_error_model(c)
+    assert dem.approx_equals(stim.DetectorErrorModel("error(0.05) D0 L0"), atol=1e-12)
