@@ -807,3 +807,60 @@ def test_nondet_obs_multi_detector_gauge_canonical_rref():
     }
     assert mech_a == expected
     assert mech_b == expected
+
+
+def test_nondet_obs_transitive_detector_and_logical_gauge_rref():
+    """Sparse back-substitution matches dense RREF for transitive detector & logical gauges."""
+    # Independent gauge bits g0..g4 on qubits 0..4:
+    #   g0 -> {D0, D1, L0}, g1 -> {D1, D2, L1}, g2 -> {D2, L2}
+    #   g3 -> {L0, L1, L3}, g4 -> {L1, L2, L3}
+    # Forward elimination preserves upper-triangular pivots:
+    #   det_pivots: 0 -> ({D0, D1}, {L0}), 1 -> ({D1, D2}, {L1}), 2 -> ({D2}, {L2})
+    #   obs_pivots: 0 -> {L0, L1, L3}, 1 -> {L1, L2, L3}
+    # Multi-hop descending back-substitution eliminates D2 from row 1 (giving {D1}, {L1, L2}),
+    # then D1 from row 0 (giving {D0}, {L0, L1, L2}), and reduces obs_pivots to:
+    #   0 -> {L0, L2}, 1 -> {L1, L2, L3}
+    # Final canonical RREF cosets modulo obs_pivots:
+    #   D0: {L0, L1, L2} ^ {L0, L2} ^ {L1, L2, L3} = {L2, L3}
+    #   D1: {L1, L2} ^ {L1, L2, L3} = {L3}
+    #   D2: {L2}
+    c = stim.Circuit("""
+        H 0 1 2 3 4
+        M 0 1 2 3 4
+        DETECTOR rec[-5]
+        DETECTOR rec[-5] rec[-4]
+        DETECTOR rec[-4] rec[-3]
+        OBSERVABLE_INCLUDE(0) rec[-5] rec[-2]
+        OBSERVABLE_INCLUDE(1) rec[-4] rec[-2] rec[-1]
+        OBSERVABLE_INCLUDE(2) rec[-3] rec[-1]
+        OBSERVABLE_INCLUDE(3) rec[-2] rec[-1]
+        """)
+    dem = get_detector_error_model(c, allow_gauge_detectors=True)
+    assert _merged_mechanisms(dem) == {
+        frozenset([(False, 0), (True, 2), (True, 3)]): pytest.approx(0.5),
+        frozenset([(False, 1), (True, 3)]): pytest.approx(0.5),
+        frozenset([(False, 2), (True, 2)]): pytest.approx(0.5),
+    }
+
+
+def test_nondet_obs_large_sparse_independent_gauges():
+    """Many independent detector-gauge rounds stay linear instead of quadratic."""
+    rounds = 5000
+    c = stim.Circuit(f"""
+        REPEAT {rounds} {{
+            RX 0
+            M 0
+            DETECTOR rec[-1]
+        }}
+        OBSERVABLE_INCLUDE(0) rec[-1]
+        """)
+    dem = get_detector_error_model(c, allow_gauge_detectors=True)
+    errors = [
+        inst
+        for inst in dem.flattened()
+        if isinstance(inst, stim.DemInstruction) and inst.type == "error"
+    ]
+    assert len(errors) == rounds
+    last_targets = errors[-1].targets_copy()
+    assert stim.target_relative_detector_id(rounds - 1) in last_targets
+    assert stim.target_logical_observable_id(0) in last_targets

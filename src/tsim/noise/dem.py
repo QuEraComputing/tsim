@@ -775,23 +775,45 @@ def _dem_with_nondeterministic_observables(
                     break
                 o_row ^= obs_pivots[opivot]
 
-    # Complete detector-first RREF over F_2: back-substitute detector pivots in
-    # descending order so each earlier detector row eliminates later detector
-    # pivots, then back-substitute logical-only gauges out of each row.
+    # Complete detector-first RREF over F_2 using sparse column-to-row indices
+    # so back-substitution touches only affected rows rather than scanning all
+    # earlier rows quadratically.
     det_keys = sorted(det_pivots)
-    for idx in range(len(det_keys) - 1, -1, -1):
-        dpivot = det_keys[idx]
+    det_col_to_rows: dict[int, list[int]] = {}
+    for pivot, (d_row, _) in det_pivots.items():
+        for d in d_row:
+            if d != pivot and d in det_pivots:
+                det_col_to_rows.setdefault(d, []).append(pivot)
+
+    for dpivot in reversed(det_keys):
+        affected = det_col_to_rows.get(dpivot)
+        if not affected:
+            continue
         d_piv, o_piv = det_pivots[dpivot]
-        for earlier in det_keys[:idx]:
+        for earlier in affected:
             d_row, o_row = det_pivots[earlier]
-            if dpivot in d_row:
-                d_row ^= d_piv
-                o_row ^= o_piv
+            d_row ^= d_piv
+            o_row ^= o_piv
+
+    obs_keys = sorted(obs_pivots)
+    obs_col_to_rows: dict[int, list[int]] = {}
+    for opivot, o_piv in obs_pivots.items():
+        for o in o_piv:
+            if o != opivot and o in obs_pivots:
+                obs_col_to_rows.setdefault(o, []).append(opivot)
+
+    for opivot in reversed(obs_keys):
+        affected = obs_col_to_rows.get(opivot)
+        if not affected:
+            continue
+        o_piv = obs_pivots[opivot]
+        for earlier in affected:
+            obs_pivots[earlier] ^= o_piv
 
     for pivot in det_keys:
         d_row, o_row = det_pivots[pivot]
-        for opivot in sorted(obs_pivots):
-            if opivot in o_row:
+        if o_row and obs_pivots:
+            for opivot in [op for op in o_row if op in obs_pivots]:
                 o_row ^= obs_pivots[opivot]
         _add_independent_error(
             merged_errors,
