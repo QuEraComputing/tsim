@@ -1001,6 +1001,34 @@ def test_nondet_obs_zero_eigenvalue_pauli_channel_1_exact():
     assert near_eps is not None
     assert all(0.0 <= p <= 0.5 for p in near_eps)
 
+    # Small positive eigenvalue with float64 cancellation: (0.2401, 0.2499, 0.2499)
+    # has lx=4e-4, ly=lz=0.02 and exact independent rates (0.0, 0.49, 0.49), giving
+    # Bell-pair no-syndrome probability 0.51^2 = 0.2601.
+    assert _exact_pauli_channel_1_probs(0.2401, 0.2499, 0.2499) == pytest.approx(
+        (0.0, 0.49, 0.49)
+    )
+    c_small_eig = stim.Circuit("""
+        H 0
+        CX 0 1
+        PAULI_CHANNEL_1(0.2401, 0.2499, 0.2499) 0
+        MXX 0 1
+        MZZ 0 1
+        DETECTOR rec[-2]
+        DETECTOR rec[-1]
+        R 2
+        H 2
+        M 2
+        OBSERVABLE_INCLUDE(0) rec[-1]
+        """)
+    dem_small_eig = get_detector_error_model(
+        c_small_eig, approximate_disjoint_errors=False
+    )
+    dist_small_eig = _syndrome_dist(dem_small_eig)
+    assert dist_small_eig.get(0b00, 0.0) == pytest.approx(0.2601)
+    assert dist_small_eig.get(0b01, 0.0) == pytest.approx(0.2499)
+    assert dist_small_eig.get(0b10, 0.0) == pytest.approx(0.2401)
+    assert dist_small_eig.get(0b11, 0.0) == pytest.approx(0.2499)
+
     # Exactly one zero eigenvalue: (0.25, 0.25, 0.0) => lx=0.5, ly=0.5, lz=0 is infeasible.
     c_one_zero = stim.Circuit("""
         H 0

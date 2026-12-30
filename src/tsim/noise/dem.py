@@ -197,16 +197,16 @@ def _exact_pauli_channel_1_probs(
     if lx <= 0.0 or ly <= 0.0 or lz <= 0.0:
         return None
 
-    rx = (ly * lz) / lx
-    ry = (lx * lz) / ly
-    rz = (lx * ly) / lz
-    if rx > 1.0 + eps or ry > 1.0 + eps or rz > 1.0 + eps:
+    if ly * lz > lx + eps or lx * lz > ly + eps or lx * ly > lz + eps:
         return None
 
+    rx = min(1.0, (ly * lz) / lx)
+    ry = min(1.0, (lx * lz) / ly)
+    rz = min(1.0, (lx * ly) / lz)
     return (
-        0.5 * (1.0 - math.sqrt(min(1.0, rx))),
-        0.5 * (1.0 - math.sqrt(min(1.0, ry))),
-        0.5 * (1.0 - math.sqrt(min(1.0, rz))),
+        0.5 * (1.0 - math.sqrt(rx)),
+        0.5 * (1.0 - math.sqrt(ry)),
+        0.5 * (1.0 - math.sqrt(rz)),
     )
 
 
