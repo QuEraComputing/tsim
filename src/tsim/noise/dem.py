@@ -181,33 +181,55 @@ def _exact_pauli_channel_1_probs(
     zero_count = int(zx) + int(zy) + int(zz)
     if zero_count == 3:
         # Exact fully depolarizing channel: PAULI_CHANNEL_1(0.25, 0.25, 0.25) == DEPOLARIZE1(0.75).
-        return (0.5, 0.5, 0.5)
-    if zero_count == 2:
+        cand = (0.5, 0.5, 0.5)
+    elif zero_count == 2:
         # Two zero eigenvalues and one positive eigenvalue lambda > 0:
         # setting the corresponding axis rate to 0.5 and the other two symmetrically to
         # (1 - sqrt(lambda)) / 2 reproduces the exact disjoint distribution.
         if not zx:
             q = 0.5 * (1.0 - math.sqrt(min(1.0, lx)))
-            return (0.5, q, q)
-        if not zy:
+            cand = (0.5, q, q)
+        elif not zy:
             q = 0.5 * (1.0 - math.sqrt(min(1.0, ly)))
-            return (q, 0.5, q)
-        q = 0.5 * (1.0 - math.sqrt(min(1.0, lz)))
-        return (q, q, 0.5)
-    if lx <= 0.0 or ly <= 0.0 or lz <= 0.0:
+            cand = (q, 0.5, q)
+        else:
+            q = 0.5 * (1.0 - math.sqrt(min(1.0, lz)))
+            cand = (q, q, 0.5)
+    elif lx <= 0.0 or ly <= 0.0 or lz <= 0.0:
         return None
+    else:
+        if ly * lz > lx + eps or lx * lz > ly + eps or lx * ly > lz + eps:
+            return None
 
-    if ly * lz > lx + eps or lx * lz > ly + eps or lx * ly > lz + eps:
+        rx = min(1.0, (ly * lz) / lx)
+        ry = min(1.0, (lx * lz) / ly)
+        rz = min(1.0, (lx * ly) / lz)
+        cand = (
+            0.5 * (1.0 - math.sqrt(rx)),
+            0.5 * (1.0 - math.sqrt(ry)),
+            0.5 * (1.0 - math.sqrt(rz)),
+        )
+
+    # Verify the candidate independent rates reproduce the disjoint distribution
+    # within tight tolerance so clamping near-zero ratios cannot hide large errors.
+    qx, qy, qz = cand
+    bx, by, bz = 1.0 - qx, 1.0 - qy, 1.0 - qz
+    pi = 1.0 - px - py - pz
+    recon_i = bx * by * bz + qx * qy * qz
+    recon_x = qx * by * bz + bx * qy * qz
+    recon_y = bx * qy * bz + qx * by * qz
+    recon_z = bx * by * qz + qx * qy * bz
+    if (
+        max(
+            abs(recon_i - pi),
+            abs(recon_x - px),
+            abs(recon_y - py),
+            abs(recon_z - pz),
+        )
+        > 1e-12
+    ):
         return None
-
-    rx = min(1.0, (ly * lz) / lx)
-    ry = min(1.0, (lx * lz) / ly)
-    rz = min(1.0, (lx * ly) / lz)
-    return (
-        0.5 * (1.0 - math.sqrt(rx)),
-        0.5 * (1.0 - math.sqrt(ry)),
-        0.5 * (1.0 - math.sqrt(rz)),
-    )
+    return cand
 
 
 def _split_mpp_products(

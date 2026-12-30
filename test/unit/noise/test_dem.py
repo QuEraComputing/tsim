@@ -1044,3 +1044,28 @@ def test_nondet_obs_zero_eigenvalue_pauli_channel_1_exact():
         """)
     with pytest.raises(ValueError, match="approximate_disjoint_errors"):
         get_detector_error_model(c_one_zero, approximate_disjoint_errors=False)
+
+    # Near-zero eigenvalue ratio clamping must not admit large reconstruction error:
+    # (0.125, 0.374999999999999, 0.1250000000000009) has ly*lz / lx ~= 4.5, and clamping
+    # rx to 1 would distort the no-error probability from 0.375 to ~0.3089.
+    assert (
+        _exact_pauli_channel_1_probs(0.125, 0.374999999999999, 0.1250000000000009)
+        is None
+    )
+    c_clamped_infeasible = stim.Circuit("""
+        H 0
+        CX 0 1
+        PAULI_CHANNEL_1(0.125, 0.374999999999999, 0.1250000000000009) 0
+        MXX 0 1
+        MZZ 0 1
+        DETECTOR rec[-2]
+        DETECTOR rec[-1]
+        R 2
+        H 2
+        M 2
+        OBSERVABLE_INCLUDE(0) rec[-1]
+        """)
+    with pytest.raises(ValueError, match="approximate_disjoint_errors"):
+        get_detector_error_model(
+            c_clamped_infeasible, approximate_disjoint_errors=False
+        )
