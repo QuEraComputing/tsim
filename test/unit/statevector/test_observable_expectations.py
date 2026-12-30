@@ -1,6 +1,6 @@
 import math
 import pickle
-from test.helpers.statevector import CIRCUITS, shot_sampler
+from typing import Any, cast
 
 import numpy as np
 import pytest
@@ -8,8 +8,10 @@ import pytest
 import tsim.sampler as sampler_module
 import tsim.statevector.gpu.tape as gpu_tape
 import tsim.statevector.program as sv_program
+import tsim.statevector.schedule as sv_schedule
 import tsim.statevector.shared as sv_shared
 import tsim.statevector.shots as shots_module
+from test.helpers.statevector import CIRCUITS, shot_sampler
 from tsim.circuit import Circuit
 from tsim.core.graph import prepare_graph
 from tsim.noise.channels import _BLOCK_SHOTS, ChannelSampler
@@ -1144,3 +1146,213 @@ def test_synthetic_tape_late_coin_dormant_rotation_and_metal_delegation():
         ev[:, 1], np.where(dets[:, 0], -INV_SQRT2, INV_SQRT2), rtol=0, atol=1e-15
     )
     np.testing.assert_allclose(ev[:, 2], math.sqrt(3.0) / 2.0, rtol=0, atol=1e-15)
+
+
+def test_py_func_parity_and_edge_branches():
+    """Verify pure-Python reference parity for Numba kernels and edge branches."""
+    # 1. Pure-Python vs JIT parity for _run_lanes (default path, shared splitting,
+    #    unshared path, all expectation modes) and _prune (watched_ev compaction).
+    serial_run_lanes = cast(Any, sv_shared._run_lanes).py_func
+
+    planned = Plan(
+        width=1,
+        num_f=0,
+        actions=(
+            MeasureDormant(branch=0),
+            Rotate(x=1, z=0, angle=np.pi / 8, sign=AffineRow(False, frozenset({0}))),
+            MeasureActive(x=0, z=1, pivot=0, branch=1),
+            Rotate(x=1, z=0, angle=np.pi / 12, sign=AffineRow(False, frozenset())),
+            MeasureActive(x=0, z=1, pivot=0, branch=2),
+            MeasureDormant(branch=3),
+        ),
+        outputs=(
+            AffineRow(False, frozenset({3})),
+            AffineRow(False, frozenset({0})),
+            AffineRow(False, frozenset({1, 3})),
+            AffineRow(False, frozenset({2})),
+        ),
+    )
+    comp = sv_program.lower(
+        planned,
+        ComponentLayout(f_selection=(), f_position={}, output_indices=(0, 1, 2, 3)),
+    )
+    program = sampler_module.CompiledProgram(
+        components=(comp,),
+        direct_f_indices=np.empty(0, dtype=np.int32),
+        direct_flips=np.empty(0, dtype=bool),
+        output_order=np.array([0, 1, 2, 3], dtype=np.int32),
+        output_reindex=None,
+        num_outputs=4,
+        num_detectors=1,
+    )
+    channels = ChannelSampler([], np.zeros((0, 0), dtype=np.uint8), seed=0)
+    host = shots_module.ShotSampler(program, channels, 1, np.random.SeedSequence(321))
+    plan_ev = host.plan(None, expectations=True)
+    lp = plan_ev.programs[0]
+    ep = plan_ev.expectations[0]
+    assert ep is not None
+
+    for share in (True, False):
+        for use_exp in (False, True):
+            words_jit = np.zeros((16, host.layout.num_words), dtype=np.uint64)
+            words_py = np.zeros((16, host.layout.num_words), dtype=np.uint64)
+            alive_jit = np.ones(16, dtype=bool)
+            alive_py = np.ones(16, dtype=bool)
+            ev_jit = np.zeros((16, 3), dtype=np.float64) if use_exp else None
+            ev_py = np.zeros((16, 3), dtype=np.float64) if use_exp else None
+            ep_arg = ep if use_exp else None
+
+            sv_shared.run_lanes(
+                0,
+                words_jit,
+                alive_jit,
+                0,
+                np.uint64(17),
+                share,
+                lp,
+                False,
+                1 << 16,
+                1,
+                ep_arg,
+                ev_jit,
+            )
+            serial_run_lanes(
+                words_py,
+                alive_py,
+                0,
+                np.uint64(17),
+                share,
+                lp,
+                False,
+                1 << 16,
+                1,
+                ep_arg,
+                ev_py,
+            )
+            np.testing.assert_array_equal(words_py, words_jit)
+            np.testing.assert_array_equal(alive_py, alive_jit)
+            if use_exp:
+                assert ev_py is not None and ev_jit is not None
+                np.testing.assert_allclose(ev_py, ev_jit, rtol=0, atol=1e-15)
+
+    # _prune.py_func watched_ev compaction when lane 0 dies and lane 1 survives.
+    amps = np.array([[1.0 + 0j, 0.0], [0.0, 1.0 + 0j]], dtype=np.complex128)
+    symbols = np.array([[1], [0]], dtype=np.uint64)
+    live = np.array([0, 1], dtype=np.int64)
+    row = np.array([0, 1], dtype=np.int64)
+    code_row = np.array([0, 1], dtype=np.int64)
+    alive = np.array([True, True], dtype=np.bool_)
+    watched_ev = np.array([[0.25, -0.5], [0.75, -0.125]], dtype=np.float64)
+    prune_row = np.array([[1]], dtype=np.uint64)
+    tests = np.array([True], dtype=np.bool_)
+    prune_py = cast(Any, sv_shared._prune).py_func
+    kept, m, pruned = prune_py(
+        amps, symbols, 2, 2, live, row, 2, code_row, alive, prune_row, tests, watched_ev
+    )
+    assert (kept, m, pruned) == (1, 1, 1)
+    assert not alive[0] and alive[1]
+    np.testing.assert_array_equal(watched_ev[0], np.array([0.75, -0.125]))
+
+    # _fill_direct_expectations.py_func parity with JIT version.
+    words_dir = np.array([[0b01], [0b10], [0b11], [0b00]], dtype=np.uint64)
+    cols = np.array([0, 1], dtype=np.int64)
+    bits = np.array([0, 1], dtype=np.int64)
+    ev_dir_jit = np.zeros((4, 2), dtype=np.float64)
+    ev_dir_py = np.zeros((4, 2), dtype=np.float64)
+    shots_module._fill_direct_expectations(words_dir, cols, bits, ev_dir_jit)
+    fill_direct_py = cast(Any, shots_module._fill_direct_expectations).py_func
+    fill_direct_py(words_dir, cols, bits, ev_dir_py)
+    np.testing.assert_array_equal(ev_dir_py, ev_dir_jit)
+
+    # 2. shots._merge_parts single-chunk owned and sliced-view paths.
+    owned = np.array([[1.0, 2.0]], dtype=np.float64)
+    merged_owned = shots_module._merge_parts(
+        [owned], np.empty((0, 2), dtype=np.float64)
+    )
+    assert merged_owned is owned
+    base = np.array([[1.0, 2.0], [3.0, 4.0]], dtype=np.float64)
+    merged_view = shots_module._merge_parts(
+        [base[:1]], np.empty((0, 2), dtype=np.float64)
+    )
+    assert merged_view.base is None
+    np.testing.assert_array_equal(merged_view, np.array([[1.0, 2.0]]))
+
+    # 3. ShotSampler._sample_part zero-shot path (expectations=True/False) &
+    #    _layout_for double-checked locking path.
+    noise_seeds = np.zeros((1, 2), dtype=np.uint64)
+    comp_seeds = np.zeros(1, dtype=np.uint64)
+    constant = np.zeros(host.layout.num_words, dtype=np.uint64)
+    w0, ev0, dev0 = host._sample_part(
+        0, 0, noise_seeds, comp_seeds, plan_ev, constant, 16, True
+    )
+    assert w0.shape[0] == 0 and ev0 is not None and ev0.shape == (0, 3) and dev0 == 0.0
+    w1, ev1, dev1 = host._sample_part(
+        0, 0, noise_seeds, comp_seeds, host.plan(None), constant, 16, False
+    )
+    assert w1.shape[0] == 0 and ev1 is None and dev1 == 0.0
+
+    # Concurrent lazy _layout_for(True) calls share one initialized ShotLayout.
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    host2 = shots_module.ShotSampler(program, channels, 1, np.random.SeedSequence(322))
+    barrier = threading.Barrier(4)
+
+    def _get_layout(_: int):
+        barrier.wait()
+        return host2._layout_for(True)
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        layouts = list(pool.map(_get_layout, range(4)))
+    assert all(layout is layouts[0] for layout in layouts)
+
+    # 4. Post-selected batch where output width (1 uint64 word) < total words
+    #    (>= 2 uint64 words, crossed once noise f-bits exceed 64) forces copy shrink.
+    lines = ["H 0", "T 0", "H 0"]
+    for _ in range(70):
+        lines.append("X_ERROR(0.005) 0")
+    lines.append("M 0")
+    lines.append("H 1")
+    lines.append("T 1")
+    lines.append("H 1")
+    lines.append("M 1")
+    lines.append("DETECTOR rec[-2]")
+    lines.append("OBSERVABLE_INCLUDE(0) rec[-1]")
+    c_wide = Circuit("\n".join(lines))
+    wide_sampler = c_wide.compile_detector_sampler(seed=7)
+    w_dets, w_ev = wide_sampler.sample(
+        shots=32,
+        separate_observables=True,
+        postselection_mask=np.array([True]),
+        observable_expectations=True,
+    )
+    assert w_dets.shape[1] == 1 and w_ev.shape == (w_dets.shape[0], 1)
+
+    # 5. schedule._observable_masks / observables_after_detectors single-kind &
+    #    greedy detector completion clearing `hold`.
+    ops_obs_only = PauliOps(
+        x=np.array([[1], [0]], dtype=bool),
+        z=np.array([[0], [1]], dtype=bool),
+        sign=np.zeros((2, 1), dtype=bool),
+        kind=np.array([ROTATION, MEASUREMENT], dtype=np.uint8),
+        angle=np.array([np.pi / 4, 0.0], dtype=np.float64),
+        slot=np.array([-1, 0], dtype=np.int32),
+    )
+    assert sv_schedule.observables_after_detectors(
+        ops_obs_only, np.array([0, 1], dtype=np.int64), np.array([True])
+    )
+
+    ops_greedy_hold = PauliOps(
+        x=np.array([[1, 0], [0, 1], [0, 0], [0, 0]], dtype=bool),
+        z=np.array([[0, 0], [0, 0], [1, 0], [0, 1]], dtype=bool),
+        sign=np.zeros((4, 1), dtype=bool),
+        kind=np.array([ROTATION, ROTATION, MEASUREMENT, MEASUREMENT], dtype=np.uint8),
+        angle=np.array([np.pi / 4, np.pi / 4, 0.0, 0.0], dtype=np.float64),
+        slot=np.array([-1, -1, 0, 1], dtype=np.int32),
+    )
+    scheduled_gh = schedule(
+        ops_greedy_hold, defer=False, observables=np.array([False, True])
+    )
+    assert sv_schedule.observables_after_detectors(
+        ops_greedy_hold, scheduled_gh.order, np.array([False, True])
+    )

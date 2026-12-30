@@ -101,6 +101,7 @@ def kernel(function: Callable) -> Callable:
             return parallel(*args)
 
     run.__doc__ = function.__doc__
+    run.py_func = serial.py_func  # pyright: ignore[reportFunctionMemberAccess]
     return run
 
 
