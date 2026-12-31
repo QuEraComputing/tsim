@@ -48,6 +48,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - `rec[-k]` pointing before the first measurement raises a `ValueError` that names
   the record and the instruction, instead of `IndexError: list index out of range`.
+- `Circuit.compile_m2d_converter()` now accounts for Clifford rotations in
+  the reference sample. After `R_X(1)`, it reported a noiseless measurement
+  as a detector and observable flip and missed an actual flip.
 - The stabilizer-rank strategies (`cat5`, `bss`, `cutting`) sample components
   with a few hundred random output bits. They failed with "a vanishing marginal
   probability distribution" above about 250 qubits, because the probability of
