@@ -46,6 +46,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   first call takes 1.1 s instead of 1.8 s. Seeded samples are unchanged.
 
 ### Fixed
+- `rec[-k]` pointing before the first measurement raises a `ValueError` that names
+  the record and the instruction, instead of `IndexError: list index out of range`.
+- `Circuit.compile_m2d_converter()` now accounts for Clifford rotations in
+  the reference sample. After `R_X(1)`, it reported a noiseless measurement
+  as a detector and observable flip and missed an actual flip.
 - `Circuit.detector_error_model()` now supports circuits with non-deterministic
   logical observables (including untouched or distance-1 observables and
   non-Clifford T-gadget circuits) by using forward fault propagation with

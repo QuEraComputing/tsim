@@ -756,6 +756,42 @@ class TestParseEmptyAnnotations:
         assert len(builder.detectors) == 1
 
 
+class TestParseRecordBeforeFirstMeasurement:
+    """A record target that reaches past the first measurement names itself and
+    its instruction, instead of failing as a list index deep in the builder."""
+
+    @pytest.mark.parametrize(
+        ("program", "record", "instruction"),
+        [
+            ("M 0\nDETECTOR rec[-2]", "rec[-2]", "DETECTOR rec[-2]"),
+            ("M 0\nDETECTOR rec[-1] rec[-3]", "rec[-3]", "DETECTOR rec[-1] rec[-3]"),
+            (
+                "OBSERVABLE_INCLUDE(0) rec[-1]",
+                "rec[-1]",
+                "OBSERVABLE_INCLUDE(0) rec[-1]",
+            ),
+            ("CX rec[-1] 0\nM 0", "rec[-1]", "CX rec[-1] 0"),
+            ("M 0\nCZ 0 rec[-2]", "rec[-2]", "CZ 0 rec[-2]"),
+            (
+                "REPEAT 2 {\nM 0\nDETECTOR rec[-1] rec[-2]\n}",
+                "rec[-2]",
+                "DETECTOR rec[-1] rec[-2]",
+            ),
+        ],
+    )
+    def test_rejected(self, program, record, instruction):
+        with pytest.raises(ValueError) as exc_info:
+            parse_stim_circuit(stim.Circuit(program))
+        message = str(exc_info.value)
+        assert message.startswith(f"{record} refers to a measurement record")
+        assert repr(instruction) in message
+
+    def test_first_record_still_accepted(self):
+        program = "M 0 1\nCX rec[-2] 0\nDETECTOR rec[-2] rec[-1]"
+        builder = parse_stim_circuit(stim.Circuit(program))
+        assert len(builder.detectors) == 1
+
+
 class TestParseObservableIncludePauliTargets:
     """OBSERVABLE_INCLUDE accepts Pauli targets in Stim but Tsim only supports
     measurement-record targets; reject Pauli targets explicitly rather than
