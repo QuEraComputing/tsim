@@ -136,16 +136,31 @@ class Schedule:
     width: int
 
 
-def schedule(ops: PauliOps, defer: bool = False) -> Schedule:
+def precedence(ops: PauliOps) -> tuple[np.ndarray, np.ndarray]:
+    """Return ``(before, ancestors)``, which ops must run before which.
+
+    ``before[i, j]``: op ``i`` must run before op ``j``; ``ancestors[j, i]``: op
+    ``i`` must run before op ``j``, transitively.
+    """
+    before = np.triu(anticommutation(ops), 1)
+    return before, _ancestors(before)
+
+
+def schedule(
+    ops: PauliOps,
+    defer: bool = False,
+    *,
+    precedences: tuple[np.ndarray, np.ndarray] | None = None,
+) -> Schedule:
     """Return an order of ``ops`` that keeps the active width small.
 
     With ``defer``, a measurement waits until the rotations left to run before it
     would all widen the array, or until the end: it runs after every rotation
-    that it does not need to precede.
+    that it does not need to precede. ``precedences`` is ``precedence(ops)``,
+    computed here if not given; the arrays are only read.
     """
     num_ops = ops.num_ops
-    before = np.triu(anticommutation(ops), 1)
-    ancestors = _ancestors(before)
+    before, ancestors = precedence(ops) if precedences is None else precedences
     successors = [np.flatnonzero(before[i]) for i in range(num_ops)]
     waiting = before.sum(axis=0)
     is_measurement = ops.kind == MEASUREMENT

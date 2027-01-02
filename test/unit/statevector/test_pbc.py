@@ -1,5 +1,7 @@
+import itertools
 from fractions import Fraction
 from math import pi
+from test.helpers.gen import gen_stim_circuit
 from test.helpers.statevector import (
     CIRCUITS,
     assert_distributions_close,
@@ -25,8 +27,11 @@ from tsim.statevector.pbc import (
     ROTATION,
     ComponentLayout,
     PauliOps,
+    _Basis,
+    _bits,
     _frame,
     _mask,
+    _patterns,
     _Reading,
     _Relations,
     _rotation_axes,
@@ -77,6 +82,40 @@ def test_ops_are_forgotten_measurements_then_rotations_then_outputs():
         assert (ops.slot[:head] == -1).all()
         rotations = np.flatnonzero(ops.kind[:head] == ROTATION)
         assert (ops.kind[rotations.min(initial=head) : head] == ROTATION).all()
+
+
+@pytest.mark.parametrize("num_lines", [0, 1, 7, 70])
+def test_anticommute_is_the_parity_of_the_symplectic_product(num_lines):
+    rng = np.random.default_rng(num_lines)
+
+    def paulis(rows, strided):
+        # NOTE: strided rows are every other column of a wider array.
+        step = 2 if strided else 1
+        shape = (step * num_lines,) if rows is None else (rows, step * num_lines)
+        x, z = rng.random(shape) < 0.5, rng.random(shape) < 0.5
+        return x[..., ::step], z[..., ::step]
+
+    def anti(x1, z1, x2, z2):
+        return bool((np.sum(x1 & z2) + np.sum(z1 & x2)) % 2)
+
+    # NOTE: a 1-D second argument takes the path for a single Pauli.
+    shapes = [(6, 5), (6, None), (None, 5), (None, None), (0, 5), (6, 0), (0, None)]
+    for (rows1, rows2), strided in itertools.product(shapes, (False, True)):
+        (x1, z1), (x2, z2) = paulis(rows1, strided), paulis(rows2, strided)
+        got = anticommute(x1, z1, x2, z2)
+        expected = np.array(
+            [
+                [anti(a, b, c, d) for c, d in zip(*np.atleast_2d(x2, z2), strict=True)]
+                for a, b in zip(*np.atleast_2d(x1, z1), strict=True)
+            ],
+            dtype=bool,
+        ).reshape(np.atleast_2d(x1).shape[0], np.atleast_2d(x2).shape[0])
+        if rows2 is None:
+            expected = expected[:, 0]
+        if rows1 is None:
+            expected = expected[0]
+        assert got.dtype == bool
+        np.testing.assert_array_equal(got, expected)
 
 
 def test_commutant_measurements_commute_with_every_op():
@@ -183,8 +222,8 @@ def test_graph_state_stabilizers_are_products_of_the_generators(seed):
     reading = object.__new__(_Reading)
     reading.num_spiders = n
     reading.neighbours = [_mask(row) for row in edges | edges.T]
-    for _ in range(20):
-        t = _mask(rng.random(n) < rng.random())
+    sets = [_mask(rng.random(n) < rng.random()) for _ in range(20)]
+    for t in [0, (1 << n) - 1, *sets]:
         product = stim.PauliString(n)
         for u in (u for u in range(n) if t >> u & 1):
             k_u = stim.PauliString(n)
@@ -254,6 +293,90 @@ def test_a_rotation_that_no_order_commutes_with_its_postselection_is_rejected():
     # spider can fix that.
     with pytest.raises(ValueError, match="no flow"):
         _rotation_axes(_reading(1, angle={0: 0.3}), ([0], [1]))
+
+
+def _greedy_rotation_axes(reading, patterns):
+    """Return ``_rotation_axes`` by its first search, which tries every spider each step."""
+    k_pattern, z_pattern = patterns
+    unplaced = sorted(reading.angle, reverse=True)
+    allowed = sum(1 << u for u in range(reading.num_spiders) if u not in reading.angle)
+    basis = _Basis()
+    for u in _bits(allowed):
+        basis.insert(k_pattern[u], 1 << u)
+
+    def witness(v):
+        if not z_pattern[v]:
+            return 0
+        for u in _bits(reading.neighbours[v] & allowed):
+            if k_pattern[u] == z_pattern[v]:
+                return 1 << u
+        return basis.solve(z_pattern[v])
+
+    placed = []
+    while unplaced:
+        found = next(
+            ((k, t) for k, v in enumerate(unplaced) if (t := witness(v)) is not None),
+            None,
+        )
+        if found is None:
+            raise ValueError("no flow")
+        k, t = found
+        v = unplaced.pop(k)
+        placed.append((v, t))
+        basis.insert(k_pattern[v], 1 << v)
+        allowed |= 1 << v
+    return placed[::-1]
+
+
+@pytest.mark.parametrize("seed", range(8))
+def test_rotation_axes_of_random_circuits_match_the_greedy_search(seed):
+    rng = np.random.default_rng(seed)
+    circuit = gen_stim_circuit(
+        int(rng.integers(4, 10)),
+        int(rng.integers(100, 300)),
+        p_x=0,
+        p_z=0,
+        p_y=0,
+        seed=seed,
+    )
+    components, layout = quantum_components(str(circuit), sample_detectors=False)
+    combined = 0
+    for component in components:
+        indices = output_indices(component)
+        reading = _Reading(component, ComponentLayout.of(component, indices, layout))
+        patterns = _patterns(reading)
+        axes = _rotation_axes(reading, patterns)
+        assert axes == _greedy_rotation_axes(reading, patterns)
+        combined += sum(t.bit_count() > 1 for _, t in axes)
+    # NOTE: sets of several spiders come from the basis, not from one neighbour.
+    assert combined
+
+
+def test_rotation_axes_of_random_readings_match_the_greedy_search():
+    rng = np.random.default_rng(0)
+    outcomes = {"placed": 0, "no flow": 0}
+    for _ in range(200):
+        n = int(rng.integers(1, 100))
+        edges = np.triu(rng.random((n, n)) < rng.choice([0.1, 0.3, 0.6]), 1)
+        rotated = np.flatnonzero(rng.random(n) < rng.random())
+        posts = [
+            (_mask(rng.random(n) < rng.random()), 0)
+            for _ in range(int(rng.integers(0, n)))
+        ]
+        reading = _reading(n, angle={int(v): 0.3 for v in rotated}, posts=posts)
+        reading.neighbours = [_mask(row) for row in edges | edges.T]
+        reading.letter = [str(rng.choice(["X", "Y"])) for _ in range(n)]
+        patterns = _patterns(reading)
+        try:
+            expected = _greedy_rotation_axes(reading, patterns)
+        except ValueError:
+            outcomes["no flow"] += 1
+            with pytest.raises(ValueError, match="no flow"):
+                _rotation_axes(reading, patterns)
+        else:
+            outcomes["placed"] += 1
+            assert _rotation_axes(reading, patterns) == expected
+    assert min(outcomes.values()) > 50
 
 
 @pytest.mark.parametrize("rhs", [0, 1])
