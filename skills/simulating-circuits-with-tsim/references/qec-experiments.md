@@ -148,12 +148,12 @@ stand-in of the circuit: `T`, `TPP` and `R_PAULI` become S-type rotations, and
 - The model is only guaranteed correct for Clifford circuits, and can be wrong for any
   detector or observable that a non-Clifford gate affects. Treat it as an approximate decoder
   prior, and judge decoders by their logical error rate on Tsim's own samples.
-- Observables must be deterministic without noise, and Stim checks this on the stand-in. With
-  `decompose_errors=True` a random observable always raises a `ValueError`; without it, Stim
-  raises (`The number of observables changed`) unless a detector shares the randomness. So a
-  real-T circuit can be rejected because its stand-in's observable is random. Check the
-  observable of the real circuit in `c.without_noise()`, and fix the observable, not the
-  flags.
+- With `decompose_errors=False` (the default), non-deterministic observables are supported via
+  `allow_non_deterministic_observables=True` (also the default) using direct fault propagation,
+  even when no detector shares the randomness. With `decompose_errors=True` (or
+  `allow_non_deterministic_observables=False`), observables must be deterministic on the
+  Clifford stand-in and Stim raises a `ValueError` otherwise; check the observable of the real
+  circuit in `c.without_noise()` and make it deterministic before decomposing.
 - Detectors that are random without noise are accepted by default; with
   `decompose_errors=True`, also pass `allow_gauge_detectors=True`.
 
