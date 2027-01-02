@@ -10,6 +10,7 @@ from typing import Any, TypeVar
 
 import numba
 import numba.core.config
+import numba.extending
 
 # NOTE: waking numba's threads costs about 0.1 ms, more than many kernel calls
 # take serially. Numba's default threading layer aborts the process when two
@@ -74,6 +75,30 @@ def jit(
         )
     except RuntimeError:
         return numba.njit(parallel=options, nogil=True, fastmath=fastmath)(function)
+
+
+def lower_to(function: Callable, intrinsic: Callable) -> None:
+    """Make numba compile calls of the Python ``function`` to the numba ``intrinsic``.
+
+    A kernel can then use an intrinsic and still run as Python (its ``py_func``),
+    where it calls ``function``; tests do that, as coverage cannot see inside
+    compiled kernels. ``function`` takes one to three arguments.
+    """
+    # NOTE: numba inlines the call in its own IR, so the intrinsic emits its
+    # instructions into the kernel, metadata included. Its inliner takes no
+    # ``*args``, hence a typing function and an implementation per arity.
+    index = function.__code__.co_argcount - 1
+    implementation = (
+        lambda a: intrinsic(a),
+        lambda a, b: intrinsic(a, b),
+        lambda a, b, c: intrinsic(a, b, c),
+    )[index]
+    typer = (
+        lambda a: implementation,
+        lambda a, b: implementation,
+        lambda a, b, c: implementation,
+    )[index]
+    numba.extending.overload(function, inline="always")(typer)
 
 
 def kernel(function: Callable) -> Callable:
