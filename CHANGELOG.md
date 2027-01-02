@@ -32,6 +32,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   corrected ones.
 
 ### Changed
+- **Determined outputs leave the state vector.** With
+  `strategy="active_statevector"`, a detector, observable or measurement that
+  the T gates leave determined is now read off the noise, like a detector of a
+  Clifford circuit, instead of keeping the directions of those T gates in the
+  state vector. This applies when the T gates it depends on commute with the
+  ones before them and are not flipped by noise, and where it does not raise
+  the active width. On the noiseless code-switching circuits of
+  [Cercelescu, Koch and Pesah](https://arxiv.org/abs/2610.06811), whose
+  detectors follow hundreds of commuting T gates, the active width drops from
+  26 to 7 (BT27) and from 63, which Tsim refused, to 7 (BT81). In the
+  tsim-bench corpus, 24 circuits get narrower: 15 distillation circuits whose
+  only noise is Z errors (to width 0) and 9 noiseless circuits of the Google
+  cultivation experiment.
+- Components whose outputs depend on the noise alone are no longer simulated:
+  their outputs are sampled like direct outputs, and `stats` counts them as
+  direct. 15-to-1 and Bravyi-Haah distillation with Z errors as their only
+  noise, whose checks are all determined, sample 9 and 24 times faster on one
+  core, and a cultivation circuit with such a component 1.2 times faster.
+  Seeded samples change where either change applies.
 - Parametric gate tags are now written in the positional form, which is the
   Tsim instruction itself: `R_X(0.1) 0` becomes `I[R_X(0.1)] 0` and
   `U3(0.1, 0.2, 0.3) 0` becomes `I[U3(0.1, 0.2, 0.3)] 0` (angles in units of
