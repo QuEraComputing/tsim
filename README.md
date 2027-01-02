@@ -1,4 +1,4 @@
-[![Docs](https://img.shields.io/badge/docs-latest-blue?style=flat&logo=mintlify)](https://bloqade.quera.com/tsim)
+[![Docs](https://img.shields.io/badge/docs-latest-blue?style=flat)](https://bloqade.quera.com/docs/run/tsim/)
 [![Coverage](https://img.shields.io/codecov/c/github/QuEraComputing/tsim?style=flat&logo=codecov)](https://codecov.io/gh/QuEraComputing/tsim)
 [![arXiv](https://img.shields.io/badge/arXiv-2604.01059-b31b1b.svg?style=flat&logo=arxiv)](https://arxiv.org/abs/2604.01059)
 [![Like This? Leave a star](https://img.shields.io/github/stars/QuEraComputing/tsim?style=flat&label=Like%20Tsim%3F%20Leave%20a%20star&color=yellow&logo=github)](https://github.com/QuEraComputing/tsim)
@@ -43,13 +43,16 @@ or with `npx skills`:
 npx skills add QuEraComputing/tsim --skill simulating-circuits-with-tsim
 ```
 
-The docs also run an MCP server that lets agents search them:
+Agents can search the Tsim docs through the separate Mintlify MCP server.
 ```bash
 claude mcp add --transport http tsim https://bloqade.quera.com/tsim/mcp
 ```
 
 ## Quick Start
-An introductory tutorial is available [here](https://bloqade.quera.com/tsim/tutorials/encoding_demo). Please also refer to the [documentation](https://bloqade.quera.com/tsim).
+
+Try the [encoding tutorial](https://bloqade.quera.com/docs/run/tsim/encoding-demo/),
+browse the [Tsim guides](https://bloqade.quera.com/docs/run/tsim/),
+or look up a class or function in the [Python API reference](https://bloqade.quera.com/docs/reference/tsim/stable/generated/tsim/).
 
 For many existing scripts, replacing `stim` with `tsim` should just work. Tsim mirrors the Stim API and supports all [Stim instructions](https://github.com/quantumlib/Stim/blob/v1.16.0/doc/gates.md), plus the [non-Clifford instructions](#supported-instructions) listed below.
 

@@ -15,8 +15,9 @@ metadata:
 Tsim samples noisy quantum circuits with non-Clifford gates. It reads Stim's circuit format plus
 a few non-Clifford instructions and mirrors Stim's sampler API, so most Stim code ports by
 changing `stim` to `tsim`. Install with `uv add bloqade-tsim` or `pip install bloqade-tsim`
-(1.1.0 or later); import as `tsim`. Docs: https://bloqade.quera.com/tsim (append `.md` to any
-page for Markdown; an MCP server for searching them is at https://bloqade.quera.com/tsim/mcp).
+(1.1.0 or later) and import as `tsim`. See the [Tsim guides](https://bloqade.quera.com/docs/run/tsim/)
+and [Python API reference](https://bloqade.quera.com/docs/reference/tsim/stable/generated/tsim/).
+The separate Mintlify MCP server is at https://bloqade.quera.com/tsim/mcp.
 
 This file covers what every task needs. Open the references when the task calls for them:
 

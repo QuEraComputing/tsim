@@ -49,7 +49,7 @@ dependencies = [
 
 [project.urls]
 Homepage = "https://github.com/QuEraComputing/tsim"
-Documentation = "https://bloqade.quera.com/tsim"
+Documentation = "https://bloqade.quera.com/docs/run/tsim/"
 Repository = "https://github.com/QuEraComputing/tsim"
 Issues = "https://github.com/QuEraComputing/tsim/issues"
 
