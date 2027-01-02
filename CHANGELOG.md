@@ -51,6 +51,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Circuit.compile_m2d_converter()` now accounts for Clifford rotations in
   the reference sample. After `R_X(1)`, it reported a noiseless measurement
   as a detector and observable flip and missed an actual flip.
+- On Linux, the `active_statevector` CPU sampler now caps its memory budget by
+  any active cgroup v1 or v2 memory limit (including ancestor limits) rather
+  than sizing chunks and shot parts solely from the host's free memory (#264).
+  Seeded samples are unchanged.
 - The stabilizer-rank strategies (`cat5`, `bss`, `cutting`) sample components
   with a few hundred random output bits. They failed with "a vanishing marginal
   probability distribution" above about 250 qubits, because the probability of
