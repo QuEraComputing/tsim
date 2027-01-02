@@ -1,24 +1,15 @@
-"""SVG diagram rendering for quantum circuits."""
+"""Circuit diagrams and notebook display wrappers."""
 
 import re
 import uuid
-from dataclasses import dataclass
-from fractions import Fraction
-from typing import Any, Iterable, Literal
+from typing import Any, Literal
 
-import numpy as np
 import stim
 import zxparam as zx
-from lxml import etree  # type: ignore
 from zxparam import Graph
 from zxparam.viz.layout import Layout
 
 from tsim.core.params import ParamLayout
-from tsim.core.tags import (
-    format_keyword_parametric_tag,
-    is_t_tag,
-    parse_parametric_tag_text,
-)
 
 _ZX_SCALE = 40
 """zxparam's default number of pixels per unit of (col, row)."""
@@ -45,14 +36,6 @@ class Diagram:
     def _repr_html_(self) -> Any:
         """Return HTML representation for Jupyter notebook display."""
         return self._html
-
-
-@dataclass
-class GateLabel:
-    """Label for a gate in the SVG diagram."""
-
-    label: str  # The gate label (can contain SVG markup)
-    annotation: str | None = None  # Optional annotation (shown as text below the gate)
 
 
 def _viewbox_size(svg: str) -> tuple[float, float] | None:
@@ -197,274 +180,11 @@ def wrap_svg_zoomable(
 """
 
 
-def _subscript(text: str) -> str:
-    """Wrap text in a subscript tspan."""
-    return f'<tspan baseline-shift="sub" font-size="14">{text}</tspan>'
-
-
-def _is_err_element(elem: etree._Element) -> bool:
-    """Check if an element is an ERR text (contains <tspan>I</tspan>)."""
-    return any(child.tag.endswith("tspan") and child.text == "I" for child in elem)
-
-
-def placeholders_to_t(
-    svg_string: str, placeholder_id_to_labels: dict[float, GateLabel]
-) -> str:
-    """Replace I_ERROR placeholder gates in an SVG diagram with actual gate names.
-
-    Supported gates are T, T†, R_Z, R_X, R_Y, U_3.
-
-    Args:
-        svg_string: The SVG string from Stim's diagram() method containing I_ERROR
-            placeholder gates whose p-value are used as identifiers.
-        placeholder_id_to_labels: Mapping from identifier (float), i.e. the p values of
-            I_ERROR gates, to GateLabel.
-
-    Returns:
-        Modified SVG string with I_ERROR gates replaced by the actual gate names.
-
-    """
-    root = etree.fromstring(svg_string.encode())
-
-    # Collect all red text elements (the identifier labels)
-    red_texts = []
-    for elem in root.iter():
-        if elem.tag.endswith("text") and elem.get("stroke") == "red" and elem.text:
-            red_texts.append(elem)
-
-    # Collect all replacements needed (without modifying the tree)
-    replacements: list[tuple[etree._Element, etree._Element, GateLabel]] = []
-
-    for placeholder_id, gate_label in placeholder_id_to_labels.items():
-        for red_text in red_texts:
-            if str(placeholder_id) in red_text.text:
-                err_text = red_text.getprevious()
-                if err_text is not None and _is_err_element(err_text):
-                    replacements.append((red_text, err_text, gate_label))
-                break
-
-    # Perform all modifications
-    for red_text, err_text, gate_label in replacements:
-        x = err_text.get("x")
-        y = err_text.get("y")
-
-        # Create the replacement text element
-        new_text = etree.Element(err_text.tag)
-        new_text.set("dominant-baseline", "central")
-        new_text.set("text-anchor", "middle")
-        new_text.set("font-family", "monospace")
-        new_text.set("font-size", "30")
-        new_text.set("x", x)
-        new_text.set("y", y)
-
-        # Handle labels that may contain XML markup
-        label = gate_label.label
-        if "<" in label:
-            fragment = etree.fromstring(f"<root>{label}</root>")
-            new_text.text = fragment.text
-            for child in fragment:
-                new_text.append(child)
-        else:
-            new_text.text = label
-
-        # Replace ERR element
-        parent = err_text.getparent()
-        if parent is not None:
-            parent.replace(err_text, new_text)
-
-        # Handle red text: remove or update
-        if gate_label.annotation is None:
-            red_parent = red_text.getparent()
-            if red_parent is not None:
-                red_parent.remove(red_text)
-        else:
-            red_text.text = gate_label.annotation
-            red_text.set("stroke", "black")
-
-    return etree.tostring(root, encoding="unicode")
-
-
-def _deduplicate_doubled_spp(svg_string: str) -> str:
-    """Replace doubled SPP elements (TPP markers) with TPP labels.
-
-    When SPP[T] is rendered with doubled Pauli targets, Stim produces
-    duplicate <rect>+<text> pairs at the same (x, y) position. This
-    function detects those duplicates, removes one copy, and renames
-    "SPP" to "TPP" in the surviving text element.
-    """
-    root = etree.fromstring(svg_string.encode())
-    children = list(root)
-
-    to_remove: list[etree._Element] = []
-    to_rename: list[etree._Element] = []
-
-    i = 0
-    while i < len(children) - 3:
-        r1 = children[i]
-        t1 = children[i + 1]
-        r2 = children[i + 2]
-        t2 = children[i + 3]
-
-        if (
-            r1.tag.endswith("rect")
-            and r1.get("fill") == "black"
-            and t1.tag.endswith("text")
-            and t1.get("fill") == "white"
-            and r2.tag.endswith("rect")
-            and r2.get("fill") == "black"
-            and t2.tag.endswith("text")
-            and t2.get("fill") == "white"
-            and r1.get("x") == r2.get("x")
-            and r1.get("y") == r2.get("y")
-        ):
-            to_remove.append(r2)
-            to_remove.append(t2)
-            to_rename.append(t1)
-            i += 4
-        else:
-            i += 1
-
-    for elem in to_remove:
-        root.remove(elem)
-
-    for text_elem in to_rename:
-        if text_elem.text:
-            text_elem.text = text_elem.text.replace("SPP", "TPP")
-
-    return etree.tostring(root, encoding="unicode")
-
-
-def _parse_parametric_tag(tag: str) -> tuple[str, dict[str, Fraction]] | None:
-    """Parse a parametric gate tag like R_Z(0.3) (or legacy R_Z(theta=0.3*pi))."""
-    try:
-        result = parse_parametric_tag_text(tag)
-    except ValueError:
-        return None
-    if result is None:
-        return None
-    gate_name, params = result
-    return gate_name, {
-        name: value.limit_denominator(10000) for name, value in params.items()
-    }
-
-
-def tagged_gates_to_placeholder(
-    circuit: stim.Circuit,
-) -> tuple[stim.Circuit, dict[float, GateLabel]]:
-    """Replace tagged gates with I_ERROR placeholder gates for rendering.
-
-    Converts S[T], S_DAG[T], I[R_X(...)], I[R_Y(...)], I[R_Z(...)], I[U3(...)]
-    to I_ERROR placeholder gates whose p-values are used as identifiers.
-
-    Args:
-        circuit: The Stim circuit to replace tagged gates with I_ERROR placeholder gates.
-
-    Returns:
-        A tuple containing the modified circuit and a dictionary mapping the p-values
-        of the I_ERROR placeholder gates to the actual gate names.
-
-    """
-    replace_dict: dict[float, GateLabel] = {}
-    modified_circ = _replace_tagged_gates(circuit, replace_dict)
-    return modified_circ, replace_dict
-
-
-def _replace_tagged_gates(
-    circuit: stim.Circuit,
-    replace_dict: dict[float, GateLabel],
-) -> stim.Circuit:
-    modified_circ = stim.Circuit()
-
-    for instr in circuit:
-        if isinstance(instr, stim.CircuitRepeatBlock):
-            modified_body = _replace_tagged_gates(instr.body_copy(), replace_dict)
-            modified_circ.append(
-                stim.CircuitRepeatBlock(
-                    instr.repeat_count, modified_body, tag=instr.tag
-                )
-            )
-            continue
-
-        # Handle TPP gates (SPP[T] and SPP_DAG[T])
-        # Double each Pauli target so the SVG contains duplicate rect+text
-        # pairs at the same position, which _deduplicate_doubled_spp() later
-        # detects and renames SPP → TPP.
-        if is_t_tag(instr.tag) and instr.name in ["SPP", "SPP_DAG"]:
-            targets = instr.targets_copy()
-            doubled: list[stim.GateTarget] = []
-            for target in targets:
-                if target.is_combiner:
-                    doubled.append(target)
-                else:
-                    # If this is a Pauli, double it and add a combiner between them.
-                    doubled.append(target)
-                    doubled.append(stim.target_combiner())
-                    doubled.append(target)
-            modified_circ.append(instr.name, doubled, [])
-            continue
-
-        # Handle T gates (S[T] and S_DAG[T])
-        if is_t_tag(instr.tag) and instr.name in ["S", "S_DAG"]:
-            for target in instr.targets_copy():
-                identifier = np.round(np.random.rand(), 6)
-                DAG = '<tspan baseline-shift="super" font-size="14">†</tspan>'
-                label = "T" + DAG if instr.name == "S_DAG" else "T"
-                replace_dict[identifier] = GateLabel(label)
-                modified_circ.append("I_ERROR", [target], identifier)
-            continue
-
-        # Handle parametric gates (I with R_X/R_Y/R_Z/U3 tag)
-        if instr.name == "I" and instr.tag:
-            result = _parse_parametric_tag(instr.tag)
-            if result is not None:
-                gate_name, params = result
-
-                if gate_name not in ("R_X", "R_Y", "R_Z", "U3"):
-                    # Unknown parametric gate, pass through unchanged.
-                    modified_circ.append(instr)
-                    continue
-
-                for target in instr.targets_copy():
-                    identifier = np.round(np.random.rand(), 6)
-
-                    if gate_name in ("R_X", "R_Y", "R_Z"):
-                        axis = gate_name[-1]
-                        label = "R" + _subscript(axis)
-                        theta = float(params["theta"])
-                        annotation = f"{theta:.4g}π"
-                        replace_dict[identifier] = GateLabel(label, annotation)
-                    else:
-                        label = "U" + _subscript("3")
-                        replace_dict[identifier] = GateLabel(label, None)
-
-                    modified_circ.append("I_ERROR", [target], identifier)
-                continue
-
-        modified_circ.append(instr)
-    return modified_circ
-
-
-_STIM_TAG_RE = re.compile(r"\[([^\]\n]*)\]")
-
-
 def render_timeline_text(c: stim.Circuit) -> Any:
-    """Render a Stim circuit as a tag-aware ASCII timeline diagram.
-
-    ``stim_timeline_text`` only recognizes parametric tags in the legacy keyword
-    form (``R_Z(theta=0.3*pi)``), so tags are rewritten to it before rendering.
-    """
+    """Render a tag-aware ASCII timeline diagram."""
     from stim_timeline_text import render_timeline_text as _render
 
-    def to_keyword_form(m: re.Match) -> str:
-        try:
-            parsed = parse_parametric_tag_text(m.group(1))
-        except (ValueError, OverflowError):
-            parsed = None
-        if parsed is None:
-            return m.group()
-        return f"[{format_keyword_parametric_tag(*parsed)}]"
-
-    return _render(_STIM_TAG_RE.sub(to_keyword_form, str(c)))
+    return _render(str(c))
 
 
 def render_svg(
@@ -472,19 +192,18 @@ def render_svg(
     type: Literal["timeline-svg", "timeslice-svg"],
     *,
     tick: int | range | None = None,
-    filter_coords: Iterable[Iterable[float] | stim.DemTarget] = ((),),
     rows: int | None = None,
     width: float | None = None,
     height: float | None = None,
     zoomable: bool = True,
 ) -> Diagram:
     """Render a Stim circuit timeline/timeslice diagram with custom labels."""
-    modified_circ, placeholder_id_to_labels = tagged_gates_to_placeholder(c)
-    svg_with_placeholders = str(
-        modified_circ.diagram(type, tick=tick, filter_coords=filter_coords, rows=rows)
-    )
-    svg = placeholders_to_t(svg_with_placeholders, placeholder_id_to_labels)
-    svg = _deduplicate_doubled_spp(svg)
+    from stim_timeline_text import render_timeline_svg, render_timeslice_svg
+
+    if type == "timeline-svg":
+        svg = str(render_timeline_svg(str(c), tick=tick))
+    else:
+        svg = str(render_timeslice_svg(str(c), tick=tick, rows=rows))
 
     # Compute the missing dimension from the SVG viewBox aspect ratio.
     if width is None and height is not None:
