@@ -144,13 +144,14 @@ def test_the_chunks_that_run_at_once_fit_in_memory(
     assert sampler._schedule(shots, None, 10) == expected
 
 
-def test_the_memory_estimate_holds_every_lane_symbol():
+def test_the_memory_estimate_holds_every_lane_bit():
     text = "R 0 1\nH 0 1\n" + "T 0\nT 1\nMPP X0*X1\n" * 300
     sampler = shot_sampler(Circuit(text).compile_sampler(seed=1))
-    program = max(sampler.plan(None).programs, key=lambda p: p.lane_words)
+    program = max(sampler.plan(None).sharing, key=lambda p: p.lane_words)
     assert program.lane_words >= 4
-    amplitudes = 3 * 16 * 2**program.width
-    assert sampler.bytes_per_shot() >= amplitudes + 2 * 8 * program.lane_words
+    amplitudes = 2 * 16 * 2**program.width
+    scratch = shared.lane_scratch(1, shared.scratch_width(program))
+    assert sampler.bytes_per_shot() >= amplitudes + sum(a.nbytes for a in scratch)
 
 
 @pytest.mark.parametrize("postselect", [False, True])

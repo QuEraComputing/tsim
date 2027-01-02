@@ -30,7 +30,17 @@ from tsim.statevector.pbc import (
     read_pauli_ops,
 )
 from tsim.statevector.plan import MeasureActive, Plan, Rotate
-from tsim.statevector.shared import key_basis, lane_program
+from tsim.statevector.shared import (
+    KeyBasis,
+    LaneProgram,
+    LaneScratch,
+    SharingProgram,
+    key_basis,
+    lane_program,
+    lane_scratch,
+    scratch_width,
+    sharing_program,
+)
 from tsim.statevector.shots import ShotSampler
 from tsim.utils.kernels import PARALLEL_WORK
 
@@ -172,6 +182,92 @@ CIRCUITS: dict[str, str] = {
         DETECTOR rec[-6] rec[-5]
         DETECTOR rec[-4]
         OBSERVABLE_INCLUDE(0) rec[-3] rec[-1]
+    """,
+}
+
+
+# NOTE: circuits for paths of the trajectory-sharing executor (``shared.run_lanes``)
+# that ``CIRCUITS`` misses; too costly for the stabilizer-rank strategies.
+SHARING_CIRCUITS: dict[str, str] = {
+    # NOTE: the outcome XOR an X error: a lane of outcome 1 dies under
+    # postselection, but for its shots with the error, which it rescues.
+    "rescue": """
+        R 0
+        H 0
+        T 0
+        H 0
+        T 0
+        H 0
+        X_ERROR(0.3) 0
+        M 0
+        DETECTOR rec[-1]
+    """,
+    # NOTE: each T after the first reads one more coin, so the coordinates of
+    # coins follow one another and join one pass over the shots.
+    "merged_coin_passes": """
+        R 0
+        MX 1 2 3
+        H 0
+        T 0
+        CX rec[-3] 0
+        T 0
+        CX rec[-2] 0
+        T 0
+        CX rec[-1] 0
+        T 0
+        H 0
+        M 0
+        DETECTOR rec[-1]
+    """,
+    # NOTE: the second T undoes the first for a coin of 1, so that lane's
+    # measurement is certain.
+    "certain_outcome": """
+        R 0
+        MX 1
+        H 0
+        T 0
+        CX rec[-1] 0
+        T 0
+        H 0
+        M 0
+        DETECTOR rec[-1]
+    """,
+    # NOTE: two signs read one coin and different key bits, so the second
+    # coordinate is the parity of two key bits (reduced on the coin).
+    "multi_bit_coordinate": """
+        MRX 0
+        H 2
+        T_DAG 2
+        R_X(-0.3474) 1
+        CX rec[-1] 1
+        CZ 1 2
+        CZ rec[-1] 2
+        M 0
+        MRX 0
+        CX 0 1
+        T_DAG 1
+        T_DAG 0
+        R_Y(-1.1062) 1
+        T 0
+        ISWAP 2 0
+        CZ rec[-3] 0
+        DEPOLARIZE2(0.5) 0 2
+        H 0
+        CY 1 2
+        SQRT_X 1
+        SWAP 1 2
+        CX 2 0
+        SQRT_Y 0
+        T 0
+        MPP Y0*X1
+        MR 1
+        MRX 0
+        MX 0
+        CZ rec[-4] 0
+        MX 2
+        H 0
+        M 0 1 2
+        DETECTOR rec[-11] rec[-3]
     """,
 }
 
@@ -436,14 +532,37 @@ def set_sharing(sampler, share: bool):
     return sampler
 
 
-def component_program(compiled, postselected=None):
-    """Return a component's key basis and lane program, outputs at bits 0, 1, …."""
+def _local(compiled, postselected):
+    """Return a component with outputs at bits 0, 1, …, its key and its mask."""
     local = replace(compiled, output_indices=tuple(range(compiled.num_outputs)))
     if postselected is None:
         postselected = np.zeros(compiled.num_outputs, dtype=bool)
-    key = key_basis(local)
+    return local, key_basis(local), postselected
+
+
+def component_program(compiled, postselected=None) -> tuple[KeyBasis, SharingProgram]:
+    """Return a component's key basis and ``SharingProgram``, outputs at bits 0, 1, …."""
+    local, key, postselected = _local(compiled, postselected)
+    output_words = -(-compiled.num_outputs // 64)
+    return key, sharing_program(local, key, output_words, postselected)
+
+
+def component_lane_program(compiled, postselected=None) -> tuple[KeyBasis, LaneProgram]:
+    """Return a component's key basis and the ``LaneProgram`` that the GPU tapes run."""
+    local, key, postselected = _local(compiled, postselected)
     output_words = -(-compiled.num_outputs // 64)
     return key, lane_program(local, key, output_words, postselected)
+
+
+def garbage_scratch(shots: int, width: int, seed: int = 0) -> LaneScratch:
+    """Return ``run_lanes`` scratch full of random values, as a reused one may be."""
+    rng = np.random.default_rng(seed)
+    scratch = lane_scratch(shots, width)
+    for array in scratch:
+        array[...] = rng.integers(
+            0, np.iinfo(array.dtype).max, array.shape, array.dtype
+        )
+    return scratch
 
 
 def sample_lanes(
@@ -454,14 +573,22 @@ def sample_lanes(
     postselected=None,
     flipped=None,
     first_shot=0,
+    work=None,
+    parallel_work=PARALLEL_WORK,
+    scratch_seed=None,
+    bucket_cost=None,
 ):
     """Sample one statevector component's outputs from given f-params.
 
     The shot words hold the component's outputs (their f-parts, constants and
     ``flipped`` bits) and its key, as ``tsim.statevector.shots`` lays them out, and
-    ``run_lanes`` adds the branch parts. Returns ``(samples, deviation, stats)``;
-    ``stats["alive"]`` tells which shots no pruning discarded, whose samples are
-    the only finished ones.
+    ``run_lanes`` adds the branch parts, with scratch full of garbage (drawn by
+    ``scratch_seed``, by default ``seed``). Returns
+    ``(samples, deviation, stats)``; ``stats["alive"]`` tells which shots no
+    pruning discarded, whose samples are the only finished ones. ``work`` (by
+    default the shots times the amplitudes) picks the kernel's serial or
+    parallel compilation, and ``parallel_work`` its parallel amplitude loops;
+    ``bucket_cost`` (by default ``shared._BUCKET_COST``) when shots group by key.
     """
     key, program = component_program(compiled, postselected)
     tape = compiled.tape
@@ -485,15 +612,22 @@ def sample_lanes(
     )
     alive = np.ones(len(words), dtype=np.bool_)
     deviation, groups, peak, size, dead = shared.run_lanes(
-        len(words) << compiled.width,
+        len(words) << compiled.width if work is None else work,
         words,
         alive,
         first_shot,
         np.uint64(seed),
         share,
         program,
+        shared.pack_bits(constant, output_words),
+        *garbage_scratch(
+            len(words),
+            scratch_width(program),
+            seed if scratch_seed is None else scratch_seed,
+        ),
         shared._POISON,
-        PARALLEL_WORK,
+        shared._BUCKET_COST if bucket_cost is None else bucket_cost,
+        parallel_work,
         numba.get_num_threads(),
     )
     bits = np.unpackbits(
