@@ -8,6 +8,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Conditional observable expectations for `active_statevector` detector sampling.**
+  `CompiledDetectorSampler.sample` now accepts `observable_expectations=True`
+  (requiring `separate_observables=True`, `bit_packed=False`,
+  `strategy="active_statevector"`, and `device` other than `"metal"`;
+  `device="auto"` runs the call on the CPU in `float64`). Instead of boolean
+  observable bits, the second returned array is `float64` of shape
+  `(rows, num_observables)` giving each shot's unbiased conditional expectation
+  of `(-1)^obs` along its sampled trajectory, reducing Monte Carlo variance
+  while keeping the detector samples and postselection behavior unchanged.
+  Mixed detector/observable components lazily build a detector-first CPU
+  schedule on the first `observable_expectations=True` call whenever it does not
+  widen the component, leaving ordinary `observable_expectations=False`
+  compilation, active widths, sampling plans, and Metal GPU support unchanged;
+  observables whose final non-coin measurement cannot run strictly after every
+  coin-free detector constraint fall back to the sampled `(-1)^obs` in
+  `{-1.0, +1.0}`.
 - **Fault distance of non-Clifford circuits (experimental).**
   `tsim.experimental.shortest_errors(circuit, max_weight=k)` returns every
   smallest set of faults that can flip an observable without flipping a

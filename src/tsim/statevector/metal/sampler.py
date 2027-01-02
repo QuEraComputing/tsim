@@ -450,15 +450,27 @@ class MetalShotSampler:
         batch_size: int | None = None,
         mask: np.ndarray | None = None,
         flip: np.ndarray | None = None,
+        expectations: bool = False,
     ) -> tuple[list[np.ndarray], float]:
         """Return the output bits ``columns`` of ``shots`` shots and the largest norm deviation.
 
         As ``ShotSampler.sample``: with a ``mask`` only the shots that pass
         postselection are returned. ``batch_size`` bounds the shots of a batch.
-        Out of GPU memory, when a kernel does not compile, and in a process
-        forked after its parent used the GPU, the call samples on the CPU, or
-        raises if the sampler is ``required`` on the GPU (``_or_cpu``).
+        Calls with ``expectations`` sample on the CPU in ``float64``. Out of GPU
+        memory, when a kernel does not compile, and in a process forked after
+        its parent used the GPU, the call samples on the CPU, or raises if the
+        sampler is ``required`` on the GPU (``_or_cpu``).
         """
+        if expectations:
+            return self._host.sample(
+                shots,
+                columns,
+                bit_packed=bit_packed,
+                batch_size=batch_size,
+                mask=mask,
+                flip=flip,
+                expectations=True,
+            )
         return self._or_cpu(
             lambda: self._accepted(
                 shots,

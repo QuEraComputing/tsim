@@ -131,6 +131,28 @@ class LaneProgram(NamedTuple):
     coupling: np.ndarray
 
 
+class ExpectationProgram(NamedTuple):
+    """Observable expectation tracking tables for one component's lane program.
+
+    Attributes:
+        obs_col: Expectation column of each observable output, ``(M,)``.
+        obs_shot_word: Shot word of each observable output, ``(M,)``.
+        obs_bit: Bit of each observable output in its shot word, ``(M,)``.
+        obs_watch: Watched slot of each observable output (-2 for 0, -1 for
+            ``±1``), ``(M,)``.
+        watch_slot: Watched slot of each action, -1 if unwatched, ``(A,)``.
+        num_watched: Number of watched measurement actions.
+
+    """
+
+    obs_col: np.ndarray
+    obs_shot_word: np.ndarray
+    obs_bit: np.ndarray
+    obs_watch: np.ndarray
+    watch_slot: np.ndarray
+    num_watched: int
+
+
 class KeyBasis(NamedTuple):
     """A component's key: parities of its f-bits that its rotation signs read.
 
@@ -151,6 +173,14 @@ def pack_bits(bits: np.ndarray, num_words: int) -> np.ndarray:
     padded = np.zeros((*bits.shape[:-1], 64 * num_words), dtype=bool)
     padded[..., : bits.shape[-1]] = bits
     return np.packbits(padded, axis=-1, bitorder="little").view("<u8").astype(np.uint64)
+
+
+def _pack_rows(bits: np.ndarray) -> list[int]:
+    """Return each row of ``bits`` as a little-endian integer bitmask."""
+    if bits.shape[1] == 0 or not bits.any():
+        return [0] * len(bits)
+    packed = np.packbits(bits, axis=1, bitorder="little")
+    return [int.from_bytes(row.tobytes(), "little") for row in packed]
 
 
 def key_basis(component: StatevectorComponent) -> KeyBasis:
@@ -244,6 +274,7 @@ def lane_program(
     prune_outputs = np.zeros((num_actions, num_outputs), dtype=bool)
     slots = np.flatnonzero(postselected & (ready >= 0))
     prune_outputs[ready[slots], slots] = True
+    pruned = np.asarray(prune_outputs.any(axis=1))
 
     out_words, output_word = np.unique(output_index >> 6, return_inverse=True)
     local_bit = 64 * output_word + (output_index & 63)
@@ -280,7 +311,7 @@ def lane_program(
         sign_row=pack_bits(signs, lane_words),
         sign_const=tape.sign_const.astype(np.int64),
         prune_first=postselected & (ready < 0),
-        pruned=np.asarray(prune_outputs.any(axis=1)),
+        pruned=pruned,
         prune_outputs=prune_outputs,
         prune_row=pack_bits(prunes, lane_words),
         out_words=out_words.astype(np.int64),
@@ -292,6 +323,96 @@ def lane_program(
         i_power=i_power,
         factor=np.stack([cos - 1j * sin, cos + 1j * sin], axis=1),
         coupling=coupling,
+    )
+
+
+def expectation_program(
+    component: StatevectorComponent,
+    observables_from: int,
+) -> ExpectationProgram | None:
+    """Return observable expectation tables for ``component``, or ``None`` if it has no observables."""
+    output_index = np.asarray(component.output_indices, dtype=np.int64)
+    obs_slots = np.flatnonzero(output_index >= observables_from)
+    if len(obs_slots) == 0:
+        return None
+    tape = component.tape
+    kind = tape.kind
+    num_actions = len(kind)
+    num_symbols = tape.sign_row.shape[1]
+    branch = tape.branch.astype(np.int64)
+    sign_bits = tape.sign_row
+    output_bits = tape.output_row
+    rotation = (kind == ROTATE_DIAG) | (kind == ROTATE)
+    dormant = kind == MEASURE_DORMANT
+    setter = np.full(num_symbols, -1, dtype=np.int64)
+    measurements = np.flatnonzero(branch >= 0)
+    setter[branch[measurements]] = measurements
+
+    det_slots = np.flatnonzero(output_index < observables_from)
+    obs_col = (output_index[obs_slots] - observables_from).astype(np.int64)
+    obs_shot_word = (output_index[obs_slots] >> 6).astype(np.int64)
+    obs_bit = (output_index[obs_slots] & 63).astype(np.int64)
+    obs_watch = np.full(len(obs_slots), -1, dtype=np.int64)
+    watch_slot = np.full(num_actions, -1, dtype=np.int64)
+    num_watched = 0
+
+    read_by_rot = np.asarray(sign_bits[rotation].any(axis=0))
+    pure_coins = branch[dormant]
+    if len(pure_coins):
+        pure_coins = pure_coins[~read_by_rot[pure_coins]]
+    q_setter = setter.copy()
+    q_setter[pure_coins] = -1
+    q_cols = np.flatnonzero(q_setter >= 0)
+    q_cols = q_cols[np.argsort(q_setter[q_cols])]
+    q_actions = q_setter[q_cols]
+    det_c = _pack_rows(output_bits[det_slots][:, pure_coins])
+    det_q = _pack_rows(output_bits[det_slots][:, q_cols])
+    pivots: dict[int, tuple[int, int]] = {}
+    zero_q_union = 0
+    for c_mask, q_mask in zip(det_c, det_q, strict=True):
+        while c_mask:
+            piv = (c_mask & -c_mask).bit_length() - 1
+            if piv not in pivots:
+                pivots[piv] = (c_mask, q_mask)
+                break
+            pc, pq = pivots[piv]
+            c_mask ^= pc
+            q_mask ^= pq
+        else:
+            zero_q_union |= q_mask
+    max_det_ready_zero = (
+        int(q_actions[zero_q_union.bit_length() - 1]) if zero_q_union else -1
+    )
+    obs_c = _pack_rows(output_bits[obs_slots][:, pure_coins])
+    obs_q = _pack_rows(output_bits[obs_slots][:, q_cols])
+    for k_idx, (c_mask, q_mask) in enumerate(zip(obs_c, obs_q, strict=True)):
+        while c_mask:
+            piv = (c_mask & -c_mask).bit_length() - 1
+            if piv not in pivots:
+                obs_watch[k_idx] = -2
+                break
+            pc, pq = pivots[piv]
+            c_mask ^= pc
+            q_mask ^= pq
+        else:
+            r = int(q_actions[q_mask.bit_length() - 1]) if q_mask else -1
+            if r < 0 or r <= max_det_ready_zero:
+                obs_watch[k_idx] = -1
+            elif int(kind[r]) == MEASURE_DORMANT:
+                obs_watch[k_idx] = -2
+            else:
+                if watch_slot[r] < 0:
+                    watch_slot[r] = num_watched
+                    num_watched += 1
+                obs_watch[k_idx] = watch_slot[r]
+
+    return ExpectationProgram(
+        obs_col=obs_col,
+        obs_shot_word=obs_shot_word,
+        obs_bit=obs_bit,
+        obs_watch=obs_watch,
+        watch_slot=watch_slot,
+        num_watched=num_watched,
     )
 
 
@@ -646,6 +767,7 @@ def _prune(
     alive,
     prune_row,
     tests,
+    watched_ev=None,
 ):
     """Drop the lanes in which a tested output reads 1, and their shots.
 
@@ -680,6 +802,9 @@ def _prune(
         if kept != r:
             _copy_lane(amps, kept, r, span)
             symbols[kept] = symbols[r]
+            if watched_ev is not None:
+                for w in range(watched_ev.shape[1]):
+                    watched_ev[kept, w] = watched_ev[r, w]
         new_row[r] = kept
         kept += 1
     for code in range(len(code_row)):
@@ -689,24 +814,19 @@ def _prune(
 
 
 @kernel
-def run_lanes(
-    words, alive, first_shot, seed, share, program, poison, parallel_work, threads
+def _run_lanes(
+    words,
+    alive,
+    first_shot,
+    seed,
+    share,
+    program,
+    poison,
+    parallel_work,
+    threads,
+    exp_program,
+    ev,
 ):
-    """Run one component on the alive shots of a chunk and add its outputs.
-
-    ``words`` holds the chunk's shot words (row ``s`` is shot ``first_shot + s``)
-    and ``program`` is the component's ``LaneProgram``. The shots' output bits get
-    the component's branch parts and coins. A pruned shot leaves ``alive``, so
-    later components skip it, and its outputs are left unfinished. The
-    amplitude loops run in up to ``4 * threads`` parallel chunks once their work
-    reaches ``parallel_work``.
-
-    Returns:
-        ``(deviation, groups, peak, size, dead)``: the largest normalization
-        deviation, the first lanes, the most lanes at once, the live lanes at the
-        end and the pruned ones.
-
-    """
     shots = words.shape[0]
     num_actions = len(program.kind)
     out_words = program.out_words
@@ -723,6 +843,12 @@ def run_lanes(
     if n == 0:
         return 0.0, 0, 0, 0, 0
     symbols, row, size = _group(words, live, n, program, share)
+    if exp_program is not None:
+        num_watched = exp_program.num_watched
+        watched_ev = np.zeros((n if num_watched else 1, num_watched), dtype=np.float64)
+    else:
+        num_watched = 0
+        watched_ev = None
     groups, peak = size, size
     amps = np.zeros((max(1, size), 1 << program.width), dtype=np.complex128)
     for r in range(size):
@@ -746,6 +872,7 @@ def run_lanes(
             alive,
             program.prune_row,
             program.prune_first,
+            watched_ev,
         )
 
     for a in range(num_actions):
@@ -800,6 +927,16 @@ def run_lanes(
                 for c in numba.prange(chunks):
                     lo, hi = size * c // chunks, size * (c + 1) // chunks
                     _weights_range(amps, lo, hi, span, x, z, i_power, w0, w1)
+        if exp_program is not None:
+            watch = exp_program.watch_slot[a] if num_watched else -1
+            lane_ev = np.empty(size if watch >= 0 else 0, dtype=np.float64)
+            if watch >= 0:
+                for r in range(size):
+                    total = w0[r] + w1[r]
+                    lane_ev[r] = (w0[r] - w1[r]) / total if total > _TINY else 0.0
+        else:
+            watch = -1
+            lane_ev = None
         # NOTE: each lane's outcome if certain (0 or 1), else -1 and its threshold.
         certain = np.empty(size, dtype=np.int64)
         threshold = np.zeros(size, dtype=np.uint64)
@@ -840,16 +977,25 @@ def run_lanes(
                 if seen[2 * r] and seen[2 * r + 1]:
                     _copy_lane(amps, child, r, span)
                     symbols[child] = symbols[r]
+                    if watched_ev is not None:
+                        for w in range(num_watched):
+                            watched_ev[child, w] = watched_ev[r, w]
                     code_row[2 * r + 1] = child
                     outcome[child], weight[child] = True, w1[r]
+                    if watched_ev is not None and lane_ev is not None and watch >= 0:
+                        watched_ev[child, watch] = -lane_ev[r]
                     child += 1
                 one = seen[2 * r + 1] and not seen[2 * r]
                 outcome[r], weight[r] = one, w1[r] if one else w0[r]
+                if watched_ev is not None and lane_ev is not None and watch >= 0:
+                    watched_ev[r, watch] = -lane_ev[r] if one else lane_ev[r]
         else:
             weight = np.empty(size)
             for r in range(size):
                 outcome[r] = certain[r] == 1
                 weight[r] = w1[r] if outcome[r] else w0[r]
+                if watched_ev is not None and lane_ev is not None and watch >= 0:
+                    watched_ev[r, watch] = -lane_ev[r] if outcome[r] else lane_ev[r]
         size = new
         peak = max(peak, size)
         if not dormant:
@@ -883,6 +1029,7 @@ def run_lanes(
                 alive,
                 program.prune_row,
                 program.prune_outputs[a],
+                watched_ev,
             )
             dead += pruned
 
@@ -909,7 +1056,71 @@ def run_lanes(
             if (coins >> np.uint64(j % 64)) & np.uint64(1):
                 for w in range(len(out_words)):
                     words[shot, out_words[w]] ^= program.coin_pattern[j, w]
+        if exp_program is not None and ev is not None and watched_ev is not None:
+            for k in range(len(exp_program.obs_col)):
+                col = exp_program.obs_col[k]
+                mode = exp_program.obs_watch[k]
+                if mode == -2:
+                    ev[shot, col] = 0.0
+                else:
+                    bit = (
+                        words[shot, exp_program.obs_shot_word[k]]
+                        >> np.uint64(exp_program.obs_bit[k])
+                    ) & np.uint64(1)
+                    sign = -1.0 if bit else 1.0
+                    ev[shot, col] = sign if mode < 0 else sign * watched_ev[e, mode]
     return deviation, groups, peak, size, dead
+
+
+def run_lanes(
+    work: int,
+    words: np.ndarray,
+    alive: np.ndarray,
+    first_shot: int,
+    seed: np.uint64,
+    share: bool,
+    program: LaneProgram,
+    poison: bool,
+    parallel_work: int,
+    threads: int,
+    exp_program: ExpectationProgram | None = None,
+    ev: np.ndarray | None = None,
+) -> tuple[float, int, int, int, int]:
+    """Run one component on the alive shots of a chunk and add its outputs.
+
+    ``words`` holds the chunk's shot words (row ``s`` is shot ``first_shot + s``)
+    and ``program`` is the component's ``LaneProgram``. The shots' output bits get
+    the component's branch parts and coins. When both ``exp_program`` and ``ev``
+    (shape ``(len(words), num_observables)``) are given, each live shot's
+    observable expectation columns are written in ``float64``; otherwise the
+    default specialization runs with zero expectation-tracking overhead. A pruned
+    shot leaves ``alive``, so later components skip it, and its outputs are left
+    unfinished. The amplitude loops run in up to ``4 * threads`` parallel chunks
+    once their work reaches ``parallel_work``.
+
+    Returns:
+        ``(deviation, groups, peak, size, dead)``: the largest normalization
+        deviation, the first lanes, the most lanes at once, the live lanes at
+        the end and the pruned ones.
+
+    """
+    if exp_program is None or ev is None:
+        exp_program = None
+        ev = None
+    return _run_lanes(
+        work,
+        words,
+        alive,
+        first_shot,
+        seed,
+        share,
+        program,
+        poison,
+        parallel_work,
+        threads,
+        exp_program,
+        ev,
+    )
 
 
 # NOTE: tests set this to fill every amplitude the executor must not read with NaN.

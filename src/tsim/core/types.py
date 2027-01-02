@@ -54,6 +54,8 @@ class SamplingGraph:
         num_outputs: Number of output vertices (measurements or detectors).
         num_detectors: Number of detector vertices.
         layout: Parameter IDs of the error, error-basis and output bits.
+        sample_detectors: Whether outputs are detectors/observables rather than
+            measurement records.
 
     """
 
@@ -63,6 +65,7 @@ class SamplingGraph:
     num_outputs: int
     num_detectors: int
     layout: ParamLayout
+    sample_detectors: bool = True
 
 
 class CompiledComponent(eqx.Module):
@@ -113,6 +116,8 @@ class CompiledProgram:
             or ``None`` when the outputs are already in order.
         num_outputs: Total number of outputs across all components.
         num_detectors: Number of detector outputs (for detector sampling).
+        sample_detectors: Whether outputs are detectors/observables rather than
+            measurement records.
 
     """
 
@@ -123,3 +128,4 @@ class CompiledProgram:
     output_reindex: np.ndarray | None
     num_outputs: int
     num_detectors: int
+    sample_detectors: bool = True
